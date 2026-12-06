@@ -44,9 +44,16 @@ export interface ColdStartConfig {
     model: string;
     /** Tried in order when the primary cannot be resolved or does not fit. */
     fallbacks: string[];
-    /** Reasoning effort for the summarizer call ("off" is accepted too). */
-    thinkingLevel: string;
-    maxTokens: number;
+    /**
+     * Reasoning effort for the summarizer call. `null` mirrors the session's own
+     * thinking level, which is what pi's built-in compaction does.
+     */
+    thinkingLevel: string | null;
+    /**
+     * Output cap for the summary call. `null` sends no cap, matching pi's own
+     * compaction (it passes no `maxTokens`, so the model's output limit applies).
+     */
+    maxTokens: number | null;
     timeoutMs: number;
   };
   /** v1 always defers to pi's keepRecentTokens policy. */
@@ -76,8 +83,8 @@ export const DEFAULTS: ColdStartConfig = {
   summarizer: {
     model: "bigwunkus-basalt/qwen4-35b-a3b-basalt-nvfp4",
     fallbacks: [],
-    thinkingLevel: "low",
-    maxTokens: 8192,
+    thinkingLevel: null,
+    maxTokens: null,
     timeoutMs: 180_000,
   },
   retention: "pi",
@@ -346,18 +353,22 @@ export function applyFile(
 
       if ("thinkingLevel" in s) {
         const v = s.thinkingLevel;
-        if (typeof v === "string" && THINKING_LEVELS.includes(v.toLowerCase())) {
+        if (v === null) config.summarizer.thinkingLevel = null;
+        else if (typeof v === "string" && THINKING_LEVELS.includes(v.toLowerCase())) {
           config.summarizer.thinkingLevel = v.toLowerCase();
         } else {
           warnings.push(
-            `"summarizer.thinkingLevel" must be one of ${THINKING_LEVELS.join(", ")} — using default`,
+            `"summarizer.thinkingLevel" must be one of ${THINKING_LEVELS.join(", ")} or null (session level) — using default`,
           );
         }
       }
 
-      const maxTokens = parseBoundedInt(s.maxTokens, MAX_TOKENS_MIN, MAX_TOKENS_MAX);
-      if (maxTokens !== undefined) config.summarizer.maxTokens = maxTokens;
-      else if ("maxTokens" in s) warnings.push('"summarizer.maxTokens" is not a number — using default');
+      if (s.maxTokens === null) config.summarizer.maxTokens = null;
+      else {
+        const maxTokens = parseBoundedInt(s.maxTokens, MAX_TOKENS_MIN, MAX_TOKENS_MAX);
+        if (maxTokens !== undefined) config.summarizer.maxTokens = maxTokens;
+        else if ("maxTokens" in s) warnings.push('"summarizer.maxTokens" is not a number — using no cap');
+      }
 
       const timeoutMs = parseBoundedInt(s.timeoutMs, TIMEOUT_MS_MIN, TIMEOUT_MS_MAX);
       if (timeoutMs !== undefined) config.summarizer.timeoutMs = timeoutMs;

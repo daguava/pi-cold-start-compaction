@@ -45,6 +45,7 @@ import {
   evaluateTurnEnd,
   isOptedInGlob,
   SkipAnnouncer,
+  hitOutputCap,
   formatRatio,
   formatTokens,
   qualifyModelRef,
@@ -267,7 +268,8 @@ export default function (pi: ExtensionAPI): void {
 
     const allMessages = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
     const conversationText = serializeConversation(convertToLlm(allMessages));
-    const budget = preparation.tokensBefore + config.summarizer.maxTokens + 4096;
+    const reserve = config.summarizer.maxTokens ?? 16_384;
+    const budget = preparation.tokensBefore + reserve + 4096;
 
     for (const candidate of candidates) {
       if (event.signal.aborted) return undefined;
@@ -292,39 +294,55 @@ export default function (pi: ExtensionAPI): void {
       );
 
       const timeout = withTimeout(event.signal, config.summarizer.timeoutMs);
-      try {
-        const response = await ctx.modelRegistry.complete(
-          candidate,
+      const requestContext = {
+        systemPrompt: buildSummarySystemPrompt({
+          previousSummary: preparation.previousSummary,
+          customInstructions: event.customInstructions,
+        }),
+        messages: [
           {
-            systemPrompt: buildSummarySystemPrompt({
-              previousSummary: preparation.previousSummary,
-              customInstructions: event.customInstructions,
-            }),
-            messages: [
+            role: "user" as const,
+            content: [
               {
-                role: "user",
-                content: [
-                  {
-                    type: "text",
-                    text: buildSummaryUserPrompt({
-                      conversationPlaceholder: conversationText,
-                      previousSummary: preparation.previousSummary,
-                      customInstructions: event.customInstructions,
-                    }),
-                  },
-                ],
-                timestamp: Date.now(),
+                type: "text" as const,
+                text: buildSummaryUserPrompt({
+                  conversationPlaceholder: conversationText,
+                  previousSummary: preparation.previousSummary,
+                  customInstructions: event.customInstructions,
+                }),
               },
             ],
+            timestamp: Date.now(),
           },
-          {
-            maxTokens: config.summarizer.maxTokens,
-            signal: mergeAbortSignals(event.signal, timeout.signal),
-            reasoning: config.summarizer.thinkingLevel as never,
-            cacheRetention: "none",
-            sessionId: uuidv7(),
-          },
+        ],
+      };
+      try {
+        // No output cap by default: pi's own compaction passes no maxTokens either,
+        // so the summarizer model's output limit applies. A cap is opt-in, and
+        // without one an 8k cut-off cannot sever the tail sections.
+        const completionOptions: Record<string, unknown> = {
+          signal: mergeAbortSignals(event.signal, timeout.signal),
+          cacheRetention: "none",
+          sessionId: uuidv7(),
+        };
+        if (config.summarizer.maxTokens !== null) completionOptions.maxTokens = config.summarizer.maxTokens;
+        const reasoning = config.summarizer.thinkingLevel ?? ctx.thinkingLevel ?? "off";
+        if (candidate.reasoning && reasoning !== "off") completionOptions.reasoning = reasoning as never;
+
+        const response = await ctx.modelRegistry.complete(
+          candidate,
+          requestContext,
+          completionOptions as never,
         );
+
+        if (hitOutputCap(response, config.summarizer.maxTokens ?? candidate.maxTokens, event.signal)) {
+          note(
+            ctx,
+            undefined,
+            `${label} stopped at the model's output limit; the summary tail may be cut`,
+            "warning",
+          );
+        }
 
         const summary = textOf(response);
         if (!isUsableSummary(summary)) {
@@ -440,7 +458,7 @@ export default function (pi: ExtensionAPI): void {
       const window = found.contextWindow;
       const fits = usage?.tokens === undefined || usage.tokens === null || usage.tokens === 0
         ? true
-        : window >= usage.tokens + config.summarizer.maxTokens + 4096;
+        : window >= usage.tokens + (config.summarizer.maxTokens ?? 16_384) + 4096;
 
       const next = { ...config.summarizer, model: id };
       if (temp) {
@@ -682,7 +700,7 @@ function statusReport(ctx: ExtensionContext, state: State, config: ColdStartConf
     `tier A (model swap in): ${armed ? "armed" : "idle"}   tier B (measured cache miss)`,
     `opt-in patterns: ${config.optIn.length === 0 ? "(none)" : config.optIn.join(", ")}`,
     `min context ${formatThreshold(config.minContext)} · cold floor ${formatThreshold(config.coldFloor)} · noise floor ${formatTokens(config.minPromptTokens)} · cooldown ${Math.round(config.cooldownMs / 1000)}s · onRestore ${config.onRestore ? "yes" : "no"}`,
-    `summarizer ${config.summarizer.model} (thinking ${config.summarizer.thinkingLevel}, max ${formatTokens(config.summarizer.maxTokens)} tokens)${config.summarizer.fallbacks.length > 0 ? ` · fallbacks ${config.summarizer.fallbacks.join(", ")}` : ""}`,
+    `summarizer ${config.summarizer.model} (thinking ${config.summarizer.thinkingLevel ?? "session"}, max ${config.summarizer.maxTokens === null ? "model default" : `${formatTokens(config.summarizer.maxTokens)} tokens`})${config.summarizer.fallbacks.length > 0 ? ` · fallbacks ${config.summarizer.fallbacks.join(", ")}` : ""}`,
     `config ${configPath()}`,
     `context ${usage === undefined || usage.percent === null ? "unknown" : `${usage.percent.toFixed(1)}% of ${formatTokens(usage.contextWindow)}`}`,
     `last turn: ${state.lastAssistant === undefined ? "none observed" : `cache hit ${formatRatio(ratioOf(state.lastAssistant.usage))} of ${formatTokens(promptTokensOfLocal(state.lastAssistant.usage))} prompt tokens`}`,

@@ -174,10 +174,21 @@ Prompt rules: carry `preparation.previousSummary` forward verbatim-in-substance 
 model ids, commands); forbid meta-commentary about summarizing; fold
 `event.customInstructions` in when the user ran `/compact` with focus text.
 
-Summarizer call: `ctx.modelRegistry.complete(model, { messages }, { maxTokens,
-signal, cacheRetention: "none", sessionId, thinkingLevel? })`. `cacheRetention:
-"none"` because a summary is written once and never replayed. Thinking defaults to
-`low`; the summary is extraction, not reasoning.
+Summarizer call: `ctx.modelRegistry.complete(model, { messages }, { signal,
+cacheRetention: "none", sessionId, maxTokens?, reasoning? })`. `cacheRetention:
+"none"` because a summary is written once and never replayed.
+
+**No output cap by default.** pi's own compaction passes no `maxTokens` at all
+(`createSummarizationOptions`), so the summarizer model's output limit applies; this
+extension matches that. An explicit cap is opt-in via `summarizer.maxTokens`, and it
+is what truncated the first live summary: 8,192 output tokens cut the text
+mid-sentence inside Critical Context. When a call stops at the model's own limit
+(`stopReason: "length"` or output at the cap), the status says so instead of
+presenting a severed summary as complete.
+
+**Thinking mirrors the session.** `summarizer.thinkingLevel: null` (the default)
+uses the session's own thinking level, which is what pi's compaction does; a string
+pins it, and `"off"` sends no reasoning field.
 
 ## 5. Summarizer selection and fallback
 
@@ -186,7 +197,8 @@ signal, cacheRetention: "none", sessionId, thinkingLevel? })`. `cacheRetention:
 - Default: `bigwunkus-basalt/qwen4-35b-a3b-basalt-nvfp4` (1M slot, cheap, fast).
 - `summarizer.fallbacks[]` is tried in order when resolution or the call fails.
 - Window guard: skip to the next fallback (then to passthrough) when
-  `model.contextWindow < tokensBefore + maxTokens + 4096`. A 262k lane cannot
+  `model.contextWindow < tokensBefore + maxTokens + 4096`, counting pi's own
+  `reserveTokens` (16,384) as the summary budget when no explicit cap is set. A 262k lane cannot
   summarize a 400k history; it must not try and truncate silently.
 - Same-lane preference: when the conversation model and summarizer share a lane,
   compaction costs no engine swap. Crossing lanes makes the gateway swap engines,
@@ -222,8 +234,8 @@ bad file degrades to defaults and never throws.
   "summarizer": {
     "model": "bigwunkus-basalt/qwen4-35b-a3b-basalt-nvfp4",
     "fallbacks": [],
-    "thinkingLevel": "low",
-    "maxTokens": 8192,
+    "thinkingLevel": null,
+    "maxTokens": null,
     "timeoutMs": 180000
   },
   "retention": "pi",

@@ -70,8 +70,8 @@ new code is imported.
   "summarizer": {
     "model": "bigwunkus-basalt/qwen4-35b-a3b-basalt-nvfp4",
     "fallbacks": [],
-    "thinkingLevel": "low",
-    "maxTokens": 8192,
+    "thinkingLevel": null,
+    "maxTokens": null,
     "timeoutMs": 180000
   },
   "retention": "pi",
@@ -109,7 +109,10 @@ new code is imported.
   re-selection, and restore alike. There is no "did the lane really change?" gate.
 - `summarizer` — the fast model that writes summaries, plus an ordered fallback
   chain. A summarizer whose context window cannot hold the history is skipped in
-  favour of the next entry, then pi's built-in compaction.
+  favour of the next entry, then pi's built-in compaction. `maxTokens: null` (the
+  default) sends **no output cap**, exactly like pi's own compaction, so the model's
+  output limit applies; set a number to cap it. `thinkingLevel: null` (the default)
+  mirrors the session's thinking level, again matching pi.
 - `retention` — `"pi"` defers to your `compaction.keepRecentTokens` (Pi's own
   retention policy). Nothing else is supported in v1.
 

@@ -138,7 +138,16 @@ describe("defaults when no config file exists (SPEC §6)", () => {
     assert.equal(DEFAULTS.minPromptTokens, 8_000);
     assert.equal(DEFAULTS.cooldownMs, 60_000);
     assert.equal(DEFAULTS.onRestore, false, "restores are excluded as a scope choice, not a warmth claim");
-    assert.equal(DEFAULTS.summarizer.thinkingLevel, "low");
+    assert.equal(
+      DEFAULTS.summarizer.thinkingLevel,
+      null,
+      "null mirrors the session's thinking level, as pi's built-in compaction does",
+    );
+    assert.equal(
+      DEFAULTS.summarizer.maxTokens,
+      null,
+      "null sends no cap: pi's own compaction passes no maxTokens either",
+    );
     assert.deepEqual(DEFAULTS.summarizer.fallbacks, []);
     assert.equal(DEFAULTS.retention, "pi");
     assert.equal(DEFAULTS.notify, true);
@@ -397,6 +406,14 @@ describe("percent and token clamping (SPEC §6, §11)", () => {
     assert.equal(hi.cooldownMs, 86_400_000);
   });
 
+  test('summarizer maxTokens/thinkingLevel accept null, meaning "no cap" / "session level"', () => {
+    const c = load('{"summarizer":{"maxTokens":null,"thinkingLevel":null}}').config.summarizer;
+    assert.equal(c.maxTokens, null, "null must survive the round trip, not fall back to a number");
+    assert.equal(c.thinkingLevel, null);
+    const { warnings } = load('{"summarizer":{"maxTokens":null,"thinkingLevel":null}}');
+    assert.deepEqual(warnings, [], "null is a valid documented value, not a schema error");
+  });
+
   test("summarizer maxTokens and timeoutMs clamp to their ranges", () => {
     const lo = load('{"summarizer":{"maxTokens":1,"timeoutMs":1}}').config.summarizer;
     assert.equal(lo.maxTokens, MAX_TOKENS_MIN);
@@ -604,8 +621,8 @@ describe("PI_COLD_START_* env overrides win over the file (SPEC §6)", () => {
       summarizer: {
         model: "fast/model",
         fallbacks: [],
-        thinkingLevel: "low",
-        maxTokens: 8_192,
+        thinkingLevel: null,
+        maxTokens: null,
         timeoutMs: 180_000,
       },
       retention: "pi",

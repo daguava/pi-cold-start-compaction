@@ -16,6 +16,7 @@
  */
 
 import type { ColdStartConfig, Threshold } from "./config.js";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 
 /** Token counters from one assistant message's `usage`. Missing fields are 0. */
 export interface UsageCounts {
@@ -521,6 +522,18 @@ export interface DecisionRecord {
  * announces once per skip kind, and stays quiet when the same kind repeats inside
  * the window. Compaction firings and failures never go through this.
  */
+/**
+ * True when the summarizer stopped because it ran out of output room rather than
+ * finishing. `stopReason: "length"` is authoritative; the token-count test covers
+ * providers that only report a capped usage figure. An aborted call is not a cap.
+ */
+export function hitOutputCap(response: AssistantMessage, budget: number, signal: AbortSignal): boolean {
+  if (signal.aborted) return false;
+  if (response.stopReason === "length") return true;
+  const spent = response.usage?.output ?? 0;
+  return spent >= budget;
+}
+
 export class SkipAnnouncer {
   private readonly announced = new Map<string, number>();
 
