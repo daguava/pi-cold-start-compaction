@@ -588,3 +588,450 @@ export function formatThreshold(threshold: Threshold): string {
     ? `${threshold.percent}%`
     : `${threshold.tokens.toLocaleString("en-US")} tokens`;
 }
+
+/** Deep copy of a config, so a rejected edit can never leak into the live one. */
+function cloneConfig(config: ColdStartConfig): ColdStartConfig {
+  return {
+    ...config,
+    optIn: [...config.optIn],
+    minContext: { ...config.minContext },
+    coldFloor: { ...config.coldFloor },
+    summarizer: { ...config.summarizer, fallbacks: [...config.summarizer.fallbacks] },
+  };
+}
+
+// ------------------------------- settings registry (§7 slash surface) --------
+
+/**
+ * One setting, addressable three ways: its canonical key (`summarizer.model`), its
+ * slash-command suffix (`cold-start-model`'s `model`), and the free-form aliases a
+ * natural-language instruction may use. `parse` validates and mutates in place;
+ * callers always hand it a clone, so a rejected value leaves the config untouched.
+ */
+export interface SettingSpec {
+  key: string;
+  command: string;
+  aliases: readonly string[];
+  help: string;
+  /** The current value, rendered the way a user would type it back. */
+  format(config: ColdStartConfig): string;
+  parse(config: ColdStartConfig, raw: string): { ok: true } | { ok: false; error: string };
+}
+
+export interface AppliedChange {
+  key: string;
+  before: string;
+  after: string;
+}
+
+export type SettingApply =
+  | { ok: true; config: ColdStartConfig; change: AppliedChange; warnings: string[] }
+  | { ok: false; config: ColdStartConfig; error: string };
+
+export interface BatchApply {
+  config: ColdStartConfig;
+  applied: AppliedChange[];
+  errors: string[];
+}
+
+/** `50000`, `50k`, `1.5M`, `50,000` — plain counts with a human suffix. */
+function parseCount(raw: string): number | undefined {
+  const t = raw.trim().toLowerCase().replace(/[_,]/g, "");
+  const m = /^(\d+(?:\.\d+)?)\s*([km])?$/.exec(t);
+  if (m === null) return undefined;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n)) return undefined;
+  const scale = m[2] === "k" ? 1_000 : m[2] === "m" ? 1_000_000 : 1;
+  return Math.round(n * scale);
+}
+
+/** `120000`, `120s`, `2m`, `1.5m`, `500ms`, `0` — plain numbers mean milliseconds. */
+function parseDurationMs(raw: string): number | undefined {
+  const t = raw.trim().toLowerCase().replace(/[_,]/g, "");
+  const m = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h)?$/.exec(t);
+  if (m === null) return undefined;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n)) return undefined;
+  const scale = m[2] === "s" ? 1_000 : m[2] === "m" ? 60_000 : m[2] === "h" ? 3_600_000 : 1;
+  return Math.round(n * scale);
+}
+
+const TRUE_WORDS = ["on", "true", "yes", "enable", "enabled", "1"];
+const FALSE_WORDS = ["off", "false", "no", "disable", "disabled", "0"];
+const UNSET_WORDS = ["session", "default", "none", "null", "unset", "auto"];
+
+function parseBoolText(raw: string): boolean | undefined {
+  const t = raw.trim().toLowerCase();
+  if (TRUE_WORDS.includes(t)) return true;
+  if (FALSE_WORDS.includes(t)) return false;
+  return undefined;
+}
+
+/**
+ * A threshold typed the way people say it: `10%` is a percent, `50000` or `50k`
+ * is a token floor, and `percent=10` / `tokens=50000` are explicit. A bare number
+ * under 100 reads as a percent, which is how the gates are usually described.
+ */
+function parseThresholdText(
+  raw: string,
+  opts: { key: string; percentMin: number; percentMax: number },
+): Threshold | undefined {
+  const t = raw.trim().toLowerCase();
+  const explicit = /^(percent|tokens)\s*[=:]\s*(.+)$/.exec(t);
+  const body = explicit !== null ? (explicit[2] ?? "").trim() : t;
+  const asPercent = explicit?.[1] === "percent" || (!explicit && body.endsWith("%"));
+  const bare = body.replace(/%$/, "").trim();
+
+  if (explicit?.[1] === "tokens") {
+    const n = parseCount(bare);
+    if (n === undefined) return undefined;
+    return { tokens: Math.min(THRESHOLD_TOKENS_MAX, Math.max(THRESHOLD_TOKENS_MIN, n)) };
+  }
+  if (asPercent) {
+    const n = parseCount(bare);
+    if (n === undefined) return undefined;
+    return { percent: Math.min(opts.percentMax, Math.max(opts.percentMin, n)) };
+  }
+  const n = parseCount(bare);
+  if (n === undefined) return undefined;
+  if (n >= THRESHOLD_TOKENS_MIN) {
+    return { tokens: Math.min(THRESHOLD_TOKENS_MAX, n) };
+  }
+  return { percent: Math.min(opts.percentMax, Math.max(opts.percentMin, n)) };
+}
+
+function splitList(raw: string): string[] {
+  return raw
+    .split(/[,\s]+/)
+    .map((v) => v.trim().toLowerCase())
+    .filter((v) => v !== "");
+}
+
+function parseGlobListText(raw: string, key: string): { values: string[]; warnings: string[] } {
+  const t = raw.trim().toLowerCase();
+  if (t === "" || t === "none" || t === "(none)") return { values: [], warnings: [] };
+  const warnings: string[] = [];
+  const values = parseOptInList(splitList(raw), warnings, key) ?? [];
+  return { values, warnings };
+}
+
+function formatThresholdForUser(threshold: Threshold): string {
+  return "tokens" in threshold ? `${threshold.tokens} tokens` : `${threshold.percent}%`;
+}
+
+function formatMs(ms: number): string {
+  if (ms === 0) return "0";
+  if (ms % 60_000 === 0) return `${ms / 60_000}m`;
+  if (ms % 1_000 === 0) return `${ms / 1_000}s`;
+  return `${ms}ms`;
+}
+
+function parseOptInText(config: ColdStartConfig, raw: string): { ok: true } | { ok: false; error: string } {
+  const { values, warnings } = parseGlobListText(raw, "optIn");
+  if (values.length === 0 && warnings.length > 0) return { ok: false, error: warnings.join("; ") };
+  if (values.length === 0 && raw.trim().toLowerCase() !== "none") {
+    return { ok: false, error: "no usable opt-in pattern in that value" };
+  }
+  config.optIn = values;
+  return { ok: true };
+}
+
+export const SETTINGS: readonly SettingSpec[] = [
+  {
+    key: "optIn",
+    command: "opt-in",
+    aliases: ["optin", "opt-in", "models", "model list", "opt in", "optins"],
+    help: `models that opt in to a cold-start compaction — exact ids or "*" patterns; "none" clears`,
+    format: (c) => (c.optIn.length === 0 ? "(none)" : c.optIn.join(", ")),
+    parse: parseOptInText,
+  },
+  {
+    key: "minContext",
+    command: "min-context",
+    aliases: ["mincontext", "minimum context", "min context", "context floor", "minimum", "min"],
+    help: `skip sessions smaller than this ("10%", "50000", "50k")`,
+    format: (c) => formatThresholdForUser(c.minContext),
+    parse: (c, raw) => {
+      const v = parseThresholdText(raw, { key: "minContext", percentMin: MIN_CONTEXT_PERCENT_MIN, percentMax: MIN_CONTEXT_PERCENT_MAX });
+      if (v === undefined) return { ok: false, error: `expected a percent or a token count, got "${raw}"` };
+      c.minContext = v;
+      return { ok: true };
+    },
+  },
+  {
+    key: "coldFloor",
+    command: "floor",
+    aliases: ["coldfloor", "cold floor", "floor", "cache floor", "cold threshold"],
+    help: `Tier B cold verdict: a cache-hit ratio below this is cold ("20%") or fewer cached tokens ("5000")`,
+    format: (c) => formatThresholdForUser(c.coldFloor),
+    parse: (c, raw) => {
+      const v = parseThresholdText(raw, { key: "coldFloor", percentMin: COLD_FLOOR_PERCENT_MIN, percentMax: COLD_FLOOR_PERCENT_MAX });
+      if (v === undefined) return { ok: false, error: `expected a percent or a token count, got "${raw}"` };
+      c.coldFloor = v;
+      return { ok: true };
+    },
+  },
+  {
+    key: "minPromptTokens",
+    command: "min-prompt",
+    aliases: ["minprompttokens", "min prompt", "noise floor", "prompt floor"],
+    help: `never compact a prompt smaller than this many tokens`,
+    format: (c) => `${c.minPromptTokens} tokens`,
+    parse: (c, raw) => {
+      const n = parseCount(raw);
+      if (n === undefined) return { ok: false, error: `expected a token count, got "${raw}"` };
+      c.minPromptTokens = Math.min(MIN_PROMPT_TOKENS_MAX, Math.max(MIN_PROMPT_TOKENS_MIN, n));
+      return { ok: true };
+    },
+  },
+  {
+    key: "cooldownMs",
+    command: "cooldown",
+    aliases: ["cooldown", "cooldownms", "cool down", "cooldown period", "backoff"],
+    help: `minimum gap between compactions ("90s", "2m", 0 disables)`,
+    format: (c) => formatMs(c.cooldownMs),
+    parse: (c, raw) => {
+      const ms = parseDurationMs(raw);
+      if (ms === undefined) return { ok: false, error: `expected a duration like "90s" or "2m", got "${raw}"` };
+      c.cooldownMs = Math.min(COOLDOWN_MS_MAX, Math.max(COOLDOWN_MS_MIN, ms));
+      return { ok: true };
+    },
+  },
+  {
+    key: "onRestore",
+    command: "on-restore",
+    aliases: ["onrestore", "on restore", "resume", "on resume"],
+    help: `also fire when a session is restored (a restored slot may still be warm)`,
+    format: (c) => (c.onRestore ? "on" : "off"),
+    parse: (c, raw) => {
+      const b = parseBoolText(raw);
+      if (b === undefined) return { ok: false, error: `expected on/off, got "${raw}"` };
+      c.onRestore = b;
+      return { ok: true };
+    },
+  },
+  {
+    key: "notify",
+    command: "notify",
+    aliases: ["notifications", "notify", "announce", "messages"],
+    help: `show notices when a compaction starts, finishes or fails`,
+    format: (c) => (c.notify ? "on" : "off"),
+    parse: (c, raw) => {
+      const b = parseBoolText(raw);
+      if (b === undefined) return { ok: false, error: `expected on/off, got "${raw}"` };
+      c.notify = b;
+      return { ok: true };
+    },
+  },
+  {
+    key: "enabled",
+    command: "enabled",
+    aliases: ["enabled", "armed", "enable"],
+    help: `arm or disarm the extension (same as /cold-start on|off)`,
+    format: (c) => (c.enabled ? "on" : "off"),
+    parse: (c, raw) => {
+      const b = parseBoolText(raw);
+      if (b === undefined) return { ok: false, error: `expected on/off, got "${raw}"` };
+      c.enabled = b;
+      return { ok: true };
+    },
+  },
+  {
+    key: "summarizer.model",
+    command: "model",
+    aliases: ["summarizer", "summary model", "summarizer model", "model"],
+    help: `provider/id of the fast model that writes summaries`,
+    format: (c) => c.summarizer.model,
+    parse: (c, raw) => {
+      const id = parseModelId(raw);
+      if (id === undefined) return { ok: false, error: `expected "provider/model-id", got "${raw}"` };
+      c.summarizer.model = id;
+      return { ok: true };
+    },
+  },
+  {
+    key: "summarizer.fallbacks",
+    command: "fallbacks",
+    aliases: ["fallback", "fallbacks", "summarizer fallbacks", "backup model"],
+    help: `ordered provider/id fallbacks, comma separated; "none" clears`,
+    format: (c) => (c.summarizer.fallbacks.length === 0 ? "(none)" : c.summarizer.fallbacks.join(", ")),
+    parse: (c, raw) => {
+      const t = raw.trim().toLowerCase();
+      if (t === "" || t === "none" || t === "(none)") {
+        c.summarizer.fallbacks = [];
+        return { ok: true };
+      }
+      const ids = parseModelList(splitList(raw));
+      if (ids === undefined || ids.length === 0) {
+        return { ok: false, error: `expected "provider/id" entries, got "${raw}"` };
+      }
+      c.summarizer.fallbacks = ids;
+      return { ok: true };
+    },
+  },
+  {
+    key: "summarizer.thinkingLevel",
+    command: "thinking",
+    aliases: ["thinking", "thinkinglevel", "thinking level", "reasoning", "effort"],
+    help: `summarizer reasoning effort; "session" mirrors the session level, "off" sends none`,
+    format: (c) => c.summarizer.thinkingLevel ?? "session",
+    parse: (c, raw) => {
+      const t = raw.trim().toLowerCase();
+      if (UNSET_WORDS.includes(t)) {
+        c.summarizer.thinkingLevel = null;
+        return { ok: true };
+      }
+      if (!THINKING_LEVELS.includes(t)) {
+        return { ok: false, error: `expected one of ${THINKING_LEVELS.join(", ")}, or "session", got "${raw}"` };
+      }
+      c.summarizer.thinkingLevel = t;
+      return { ok: true };
+    },
+  },
+  {
+    key: "summarizer.maxTokens",
+    command: "max-tokens",
+    aliases: ["maxtokens", "max tokens", "cap", "output cap", "summary cap"],
+    help: `summary output cap; "none"/"model" sends no cap, exactly like pi's own compaction`,
+    format: (c) => (c.summarizer.maxTokens === null ? "model default" : `${c.summarizer.maxTokens} tokens`),
+    parse: (c, raw) => {
+      const t = raw.trim().toLowerCase();
+      // "model default" is how this setting renders, so it must parse back.
+      if (UNSET_WORDS.includes(t) || t === "model" || t === "model default") {
+        c.summarizer.maxTokens = null;
+        return { ok: true };
+      }
+      const n = parseCount(raw);
+      if (n === undefined) return { ok: false, error: `expected a token count or "none", got "${raw}"` };
+      c.summarizer.maxTokens = Math.min(MAX_TOKENS_MAX, Math.max(MAX_TOKENS_MIN, n));
+      return { ok: true };
+    },
+  },
+  {
+    key: "summarizer.timeoutMs",
+    command: "timeout",
+    aliases: ["timeout", "timeoutms", "summary timeout"],
+    help: `give up on a summary call after this long ("180s", "3m")`,
+    format: (c) => formatMs(c.summarizer.timeoutMs),
+    parse: (c, raw) => {
+      const ms = parseDurationMs(raw);
+      if (ms === undefined) return { ok: false, error: `expected a duration like "180s", got "${raw}"` };
+      c.summarizer.timeoutMs = Math.min(TIMEOUT_MS_MAX, Math.max(TIMEOUT_MS_MIN, ms));
+      return { ok: true };
+    },
+  },
+];
+
+/**
+ * Conditions that will not fail validation but leave the extension inert or
+ * unexpectedly broad — worth echoing back after a change.
+ */
+function useWarnings(config: ColdStartConfig): string[] {
+  const out: string[] = [];
+  if (config.enabled && config.optIn.length === 0) {
+    out.push("opt-in list is empty: no model can trigger a compaction");
+  }
+  if (config.summarizer.fallbacks.includes(config.summarizer.model)) {
+    out.push("the summarizer also appears in its own fallback list");
+  }
+  if (config.minContext !== undefined && "tokens" in config.minContext && config.minContext.tokens > 400_000) {
+    out.push("minContext is very large: few sessions will ever qualify");
+  }
+  return out;
+}
+
+/** Normalise a name: case, whitespace, a leading "--", and a "cold-start-" prefix. */
+function normaliseSettingName(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/^--?/, "")
+    .replace(/^cold-start-?/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Resolve a key, command suffix or alias to its setting. Undefined when unknown. */
+export function findSetting(name: string): SettingSpec | undefined {
+  const n = normaliseSettingName(name);
+  if (n === "") return undefined;
+  const dotted = n.replace(/\s+/g, "");
+  for (const spec of SETTINGS) {
+    if (normaliseSettingName(spec.key) === n || spec.key.toLowerCase() === dotted) return spec;
+    if (normaliseSettingName(spec.command) === n) return spec;
+    for (const alias of spec.aliases) {
+      if (normaliseSettingName(alias) === n) return spec;
+    }
+  }
+  return undefined;
+}
+
+/** Every addressable name, for help text and unknown-name diagnostics. */
+export function settingNames(): string[] {
+  return SETTINGS.map((s) => `cold-start-${s.command}`).concat(["cold-start set <key> <value>"]);
+}
+
+/** `cold-start-floor  20%   Tier B cold verdict…` — one line per setting. */
+export function settingHelp(config: ColdStartConfig): string[] {
+  const pad = SETTINGS.reduce((n, s) => Math.max(n, `cold-start-${s.command}`.length), 0);
+  return SETTINGS.map((s) => {
+    const name = `cold-start-${s.command}`.padEnd(pad);
+    return `${name}  ${s.format(config).padEnd(14)}  ${s.help}`;
+  });
+}
+
+/**
+ * Apply one change to a clone. A rejected value returns the config untouched, so a
+ * caller can retry or report without any risk of a partial edit.
+ */
+export function applySetting(config: ColdStartConfig, name: string, raw: string): SettingApply {
+  const spec = findSetting(name);
+  if (spec === undefined) {
+    return {
+      ok: false,
+      config,
+      error: `unknown setting "${name}" — see ${settingNames().slice(0, 3).join(", ")} …`,
+    };
+  }
+  const next = cloneConfig(config);
+  const before = spec.format(next);
+  const parsed = spec.parse(next, raw);
+  if (!parsed.ok) return { ok: false, config, error: parsed.error };
+  const after = spec.format(next);
+  const warnings = useWarnings(next);
+  return { ok: true, config: next, change: { key: spec.key, before, after }, warnings };
+}
+
+/**
+ * Apply a batch in order, cloning once per accepted change and keeping going after
+ * rejections: an NL instruction often mixes one valid change with one guess.
+ */
+export function applySettings(
+  config: ColdStartConfig,
+  changes: ReadonlyArray<{ key: string; value: string }>,
+): BatchApply {
+  let current = config;
+  const applied: AppliedChange[] = [];
+  const errors: string[] = [];
+  for (const change of changes) {
+    const result = applySetting(current, change.key, change.value);
+    if (!result.ok) {
+      errors.push(`${change.key}: ${result.error}`);
+      continue;
+    }
+    current = result.config;
+    applied.push(result.change);
+    errors.push(...result.warnings);
+  }
+  return { config: current, applied, errors };
+}
+
+/** `optIn=*deepseek*`, `summarizer.model=…` — the state an NL instruction edits. */
+export function configSnapshot(config: ColdStartConfig): string[] {
+  const lines = ["version=" + String(config.version), "enabled=" + (config.enabled ? "on" : "off")];
+  for (const spec of SETTINGS) {
+    if (spec.key === "enabled") continue;
+    lines.push(`${spec.key}=${spec.format(config)}`);
+  }
+  return lines;
+}
