@@ -116,11 +116,25 @@ First-turn-of-run messages legitimately show `cacheRead == 0`; the
 `minContext` gate keeps fresh sessions silent, and a resumed large session
 compacting once is intended behaviour.
 
-### 3.3 Decision record
+### 3.3 Decision record and notices
 
-Every evaluation writes one line to the status surface: tier, reason, prompt
-tokens, hit ratio, context percent, action. `/cold-start status` shows the last
-five. No dump on promotion; the record exists for trust-building.
+Every evaluation is recorded: tier, reason, prompt tokens, hit ratio, context
+percent, action. `/cold-start status` shows the last five. No dump on promotion;
+the record exists for trust-building.
+
+**Notices are gated separately**, because pi's `notify()` writes permanently into
+the session log rather than showing a fading toast — there is no transient surface
+to use, so anything routine has to stay quiet:
+
+- Tier B runs every turn, so its skips **never** notify. A per-turn "context 18.1%
+  is below the minimum" fills the log with noise; that is exactly what the first
+  live session produced before this rule existed.
+- A Tier A skip (a user-initiated model change) notifies **once per skip kind**,
+  then stays silent for 10 minutes on repeats. Three swaps to a non-opted model
+  produce one notice, not three.
+- Compaction start, completion and failure always notify — those are events the
+  operator must see, especially the cross-lane engine swap.
+- The full detail is always available on demand through `/cold-start status`.
 
 ## 4. Compaction content contract
 

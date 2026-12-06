@@ -509,6 +509,39 @@ export interface DecisionRecord {
   model?: string | undefined;
 }
 
+/**
+ * Decides whether a *skip* deserves a user-visible notice.
+ *
+ * Routine skips must never notify: Tier B evaluates every turn, so a per-turn
+ * notice ("context 18.1% is below the minimum") becomes a wall of entries in the
+ * session log, which pi renders permanently — there is no fading toast to use.
+ * The decision log always records every evaluation; this only gates the notices.
+ *
+ * Policy: Tier B skips are silent. A Tier A skip (a user-initiated model change)
+ * announces once per skip kind, and stays quiet when the same kind repeats inside
+ * the window. Compaction firings and failures never go through this.
+ */
+export class SkipAnnouncer {
+  private readonly announced = new Map<string, number>();
+
+  constructor(private readonly repeatMs: number = 10 * 60_000) {}
+
+  shouldAnnounce(tier: TriggerTier, skip: SkipReason | undefined, now: number = Date.now()): boolean {
+    if (skip === undefined) return false;
+    if (tier === "B") return false;
+    const key = `${tier}:${skip.kind}`;
+    const last = this.announced.get(key);
+    if (last !== undefined && now - last < this.repeatMs) return false;
+    this.announced.set(key, now);
+    return true;
+  }
+
+  /** Forget a kind, so the next occurrence announces again (used on config change). */
+  reset(): void {
+    this.announced.clear();
+  }
+}
+
 export class DecisionLog {
   private readonly entries: DecisionRecord[] = [];
 

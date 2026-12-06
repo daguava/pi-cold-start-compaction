@@ -132,6 +132,12 @@ Bad values never throw: they degrade to the default and print one warning.
 | `/cold-start-model <provider/id>` | Set the summarizer (persisted; add `--temp` for this session only) |
 | `/cold-start-now [focus]` | Force one fast compaction, bypassing opt-in and gates. `focus` becomes extra summariser instructions |
 
+Notices are deliberately quiet: routine per-turn skips (Tier B) never notify, and a
+Tier A skip notifies once per reason and then stays silent for ten minutes. Pi's
+`notify()` writes permanently into the session log rather than showing a fading
+toast, so anything routine has to stay out of it. Every evaluation is still
+visible in `/cold-start status`.
+
 The status footer shows `❄ cold-start armed · qwen4/… · floor 20%` while enabled.
 
 ## What the summary looks like

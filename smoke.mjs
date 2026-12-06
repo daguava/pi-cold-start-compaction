@@ -332,6 +332,48 @@ check(
   JSON.stringify(notices.slice(-1)),
 );
 
+// ── 10b. routine skips must not spam the session log ─────────────────────
+notices.length = 0;
+const smallCtx = () => makeCtx(DEEPSEEK, 2);
+for (let turn = 0; turn < 5; turn++) {
+  await fire(
+    "turn_end",
+    {
+      type: "turn_end",
+      turnIndex: 10 + turn,
+      messageEntryId: "m",
+      toolResultEntryIds: [],
+      toolResults: [],
+      message: assistantMessage({ input: 400, output: 20, cacheRead: 20_000, cacheWrite: 0 }, DEEPSEEK),
+    },
+    smallCtx(),
+  );
+}
+check("five routine Tier B skips emit zero notices", notices.length === 0, JSON.stringify(notices));
+
+await commands.get("cold-start").handler("status", makeCtx(DEEPSEEK, 2));
+check(
+  "the skips are still recorded in the decision log",
+  seen("recent:").length > 0 && seen("context ").length > 0,
+  seen("recent:")[0] ?? "none",
+);
+
+// Tier A repeats of an already-announced skip kind stay silent (debounced).
+notices.length = 0;
+const abandon = { type: "model_select", model: QWEN27, previousModel: DEEPSEEK, source: "set" };
+for (let i = 0; i < 3; i++) await fire("model_select", abandon, makeCtx(QWEN27));
+check(
+  "a repeated Tier A skip kind is debounced after the first announcement",
+  notices.filter((n) => n.includes("opt-in")).length === 0,
+  JSON.stringify(notices),
+);
+// restore the lane so later steps see a settled model
+await fire(
+  "model_select",
+  { type: "model_select", model: DEEPSEEK, previousModel: QWEN27, source: "set" },
+  makeCtx(DEEPSEEK),
+);
+
 // ── 11. off switch ─────────────────────────────────────────────────────────
 await commands.get("cold-start").handler("off", makeCtx(DEEPSEEK));
 compactCalls.length = 0;

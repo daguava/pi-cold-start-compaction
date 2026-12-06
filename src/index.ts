@@ -44,6 +44,7 @@ import {
   evaluateModelSelect,
   evaluateTurnEnd,
   isOptedInGlob,
+  SkipAnnouncer,
   formatRatio,
   formatTokens,
   qualifyModelRef,
@@ -94,6 +95,8 @@ export default function (pi: ExtensionAPI): void {
     lastAssistant: undefined,
     latestCtx: null,
   };
+
+  const skipAnnouncer = new SkipAnnouncer();
 
   /** Effective config: file value overlaid by this session's /cold-start edits. */
   const cfg = (): ColdStartConfig => {
@@ -515,6 +518,10 @@ export default function (pi: ExtensionAPI): void {
   ): void {
     const body = text ?? evaluation?.skip?.detail;
     if (body === undefined) return;
+    // Skip notices go through the announcer; explicit messages always show.
+    if (text === undefined && evaluation !== undefined) {
+      if (!skipAnnouncer.shouldAnnounce(evaluation.tier, evaluation.skip)) return;
+    }
     notify(ctx, `cold-start: ${body}`, kind);
   }
 
