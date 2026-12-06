@@ -51,17 +51,19 @@ it is evicted; there is no five-minute TTL to time against.
 
 ## Install
 
+Not on npm yet — install from a checkout:
+
 ```bash
-git clone <your-fork>/pi-cold-start-compaction ~/Projects/pi-cold-start-compaction
-cd ~/Projects/pi-cold-start-compaction && npm install
+git clone https://github.com/daguava/pi-cold-start-compaction.git
+cd pi-cold-start-compaction && npm install
 ```
 
-Then add the entry point to `~/.pi/agent/settings.json`:
+Then add the entry point to `~/.pi/agent/settings.json` (absolute path):
 
 ```json
 {
   "extensions": [
-    "/home/mitch/Projects/pi-cold-start-compaction/src/index.ts"
+    "/absolute/path/to/pi-cold-start-compaction/src/index.ts"
   ]
 }
 ```
@@ -88,7 +90,7 @@ new code is imported.
     "onRestore": false
   },
   "summarizer": {
-    "model": "bigwunkus-basalt/qwen4-35b-a3b-basalt-nvfp4",
+    "model": "your-provider/your-fast-model",
     "fallbacks": [],
     "thinkingLevel": null,
     "maxTokens": null,
@@ -103,7 +105,7 @@ new code is imported.
   opt-in list is the whole contract**: a model it does not match is never touched.
   `*` is a wildcard matching any run of characters (including none), so
   `"*deepseek*"` opts in every DeepSeek lane on every provider, and
-  `"bigwunkus-basalt/*"` sweeps one provider. A bare `provider/id` is an exact
+  `"provider/*"` sweeps one provider. A bare `provider/id` is an exact
   match, so existing configs keep their behaviour. A pattern **with** a slash is
   anchored to `provider/id`; a pattern **without** one is a model-id pattern
   tested against the bare id, which is why `*deepseek*` needs no provider part.

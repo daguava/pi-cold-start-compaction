@@ -4,6 +4,41 @@
   "description": "Cold-start compaction for Pi Coding Agent: compacts a session on a fast local model exactly when its prompt cache is provably cold (model swap in, or a measured cache miss).",
   "type": "module",
   "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi",
+    "cold-start",
+    "prompt-cache",
+    "kv-cache",
+    "context-compaction",
+    "compaction",
+    "prefix-cache",
+    "ai-agents",
+    "typescript"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "author": "daguava",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/daguava/pi-cold-start-compaction.git"
+  },
+  "homepage": "https://github.com/daguava/pi-cold-start-compaction#readme",
+  "bugs": {
+    "url": "https://github.com/daguava/pi-cold-start-compaction/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "SPEC.md"
+  ],
   "pi": {
     "extensions": [
       "./src/index.ts"
