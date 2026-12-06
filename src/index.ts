@@ -1,0 +1,704 @@
+/**
+ * pi-cold-start-compaction — Pi Coding Agent extension.
+ *
+ * Compacts a session on a fast local model exactly when its prompt cache is
+ * provably cold. Two triggers:
+ *
+ *   Tier A  `model_select`   — the conversation switched *into* an opted-in
+ *            model. The new lane has zero KV for this prefix, so the prefill is
+ *            guaranteed; compacting first converts a full-context prefill into
+ *            a ~20k one.
+ *
+ *   Tier B  `turn_end`       — the finished call reported (via `usage.cacheRead`)
+ *            that a large prompt was re-prefilled. The cold turn is already
+ *            paid; compacting now keeps the following ones cheap.
+ *
+ * `session_before_compact` replaces the summarization call with the configured
+ * fast model. Every failure path passes through to pi's built-in compaction:
+ * the handler never cancels a compaction and never throws.
+ *
+ * This is the only file that touches the pi API. Trigger arithmetic lives in
+ * ./cold (pure, unit-tested), prompt construction in ./prompt, config in ./config.
+ */
+
+import { uuidv7 } from "@earendil-works/pi-ai";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
+import type {
+  ExtensionAPI,
+  ExtensionCommandContext,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
+import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
+import {
+  configPath,
+  formatThreshold,
+  loadConfig,
+  persistConfig,
+  qualifyModel,
+  type ColdStartConfig,
+  type Threshold,
+} from "./config.js";
+import {
+  DecisionLog,
+  evaluateModelSelect,
+  evaluateTurnEnd,
+  isOptedInGlob,
+  formatRatio,
+  formatTokens,
+  qualifyModelRef,
+  usageCounts,
+  type ModelRef,
+  type TriggerEvaluation,
+  type UsageCounts,
+} from "./cold.js";
+import {
+  buildSummarySystemPrompt,
+  buildSummaryUserPrompt,
+  isUsableSummary,
+} from "./prompt.js";
+
+const STATUS_KEY = "cold-start";
+
+/** Session-scoped escape hatch set by /cold-start-now, consumed by the hook. */
+const FORCE_KEY = "__piColdStartCompactionForce";
+
+interface State {
+  config: ColdStartConfig;
+  warnings: string[];
+  sessionOverrides: Partial<ColdStartConfig> | null;
+  decisions: DecisionLog;
+  lastCompactionAt: number | null;
+  inFlight: boolean;
+  lastModelKey: string | undefined;
+  lastAssistant: { usage: UsageCounts; modelKey: string | undefined } | undefined;
+  latestCtx: ExtensionContext | null;
+}
+
+interface AutocompleteItemLike {
+  value: string;
+  label: string;
+  description?: string;
+}
+
+export default function (pi: ExtensionAPI): void {
+  const boot = loadConfig();
+  const state: State = {
+    config: boot.config,
+    warnings: boot.warnings,
+    sessionOverrides: null,
+    decisions: new DecisionLog(20),
+    lastCompactionAt: null,
+    inFlight: false,
+    lastModelKey: undefined,
+    lastAssistant: undefined,
+    latestCtx: null,
+  };
+
+  /** Effective config: file value overlaid by this session's /cold-start edits. */
+  const cfg = (): ColdStartConfig => {
+    const base = state.config;
+    const over = state.sessionOverrides;
+    if (over === null) return base;
+    return {
+      ...base,
+      ...over,
+      summarizer: { ...base.summarizer, ...(over.summarizer ?? {}) },
+      minContext: { ...(over.minContext ?? base.minContext) },
+      coldFloor: { ...(over.coldFloor ?? base.coldFloor) },
+    };
+  };
+
+  const notify = (ctx: ExtensionContext, text: string, kind: "info" | "warning" | "error" = "info"): void => {
+    if (!cfg().notify) return;
+    ctx.ui.notify(text, kind);
+  };
+
+  const say = (ctx: ExtensionContext, text: string, kind: "info" | "warning" | "error" = "info"): void => {
+    ctx.ui.notify(text, kind);
+  };
+
+  const footer = (ctx: ExtensionContext): void => {
+    const config = cfg();
+    if (!config.enabled) {
+      ctx.ui.setStatus(STATUS_KEY, undefined);
+      return;
+    }
+    const active = qualifyModelRef(toRef(ctx.model));
+    const opted = isOptedInGlob(active, config.optIn);
+    const summary = summarizeSummarizer(config.summarizer.model);
+    ctx.ui.setStatus(
+      STATUS_KEY,
+      `❄ cold-start ${opted ? "armed" : "idle"} · ${summary} · floor ${formatThreshold(config.coldFloor)}`,
+    );
+  };
+
+  const resetRun = (ctx: ExtensionContext): void => {
+    state.lastAssistant = undefined;
+    state.lastModelKey = qualifyModelRef(toRef(ctx.model));
+    state.inFlight = false;
+    state.lastCompactionAt = null;
+  };
+
+  // ── event wiring ────────────────────────────────────────────────────────────
+
+  pi.on("session_start", (_event, ctx) => {
+    state.latestCtx = ctx;
+    resetRun(ctx);
+    footer(ctx);
+    for (const warning of state.warnings) ctx.ui.notify(`cold-start: ${warning}`, "warning");
+    state.warnings = [];
+  });
+
+  pi.on("session_shutdown", () => {
+    state.inFlight = false;
+  });
+
+  pi.on("model_select", (event, ctx) => {
+    state.latestCtx = ctx;
+    const model = toRef(event.model);
+    state.lastModelKey = qualifyModelRef(model);
+
+    const evaluation = evaluateModelSelect({
+      config: cfg(),
+      model,
+      previousModel: toRef(event.previousModel ?? undefined),
+      source: event.source,
+      contextPercent: contextPercentOf(ctx),
+      inFlight: state.inFlight,
+      sinceLastCompactionMs: elapsed(state.lastCompactionAt),
+    });
+
+    record(evaluation, qualifyModelRef(model));
+    footer(ctx);
+    if (evaluation.shouldCompact) {
+      fireCompaction(ctx, evaluation);
+    } else {
+      note(ctx, evaluation);
+    }
+  });
+
+  pi.on("turn_end", (event, ctx) => {
+    state.latestCtx = ctx;
+    const message = event.message as AgentMessage;
+    if (message.role !== "assistant") return;
+    const assistant = message as AssistantMessage;
+    const modelKey = qualifyModelRef(
+      assistant.provider !== undefined
+        ? { provider: String(assistant.provider), id: assistant.model }
+        : undefined,
+    );
+
+    state.lastAssistant = { usage: usageCounts(assistant.usage), modelKey };
+
+    const evaluation = evaluateTurnEnd({
+      config: cfg(),
+      model: toRef(ctx.model),
+      usage: assistant.usage,
+      contextPercent: contextPercentOf(ctx),
+      inFlight: state.inFlight,
+      sinceLastCompactionMs: elapsed(state.lastCompactionAt),
+      modelChangedSinceLastMessage:
+        state.lastModelKey !== undefined && modelKey !== undefined && state.lastModelKey !== modelKey,
+    });
+
+    record(evaluation, qualifyModelRef(toRef(ctx.model)));
+    footer(ctx);
+    if (evaluation.shouldCompact) fireCompaction(ctx, evaluation);
+    else note(ctx, evaluation);
+  });
+
+  pi.on("session_compact", (event, ctx) => {
+    state.inFlight = false;
+    state.lastCompactionAt = Date.now();
+    if (event.fromExtension) {
+      note(ctx, undefined, `compaction completed on ${summarizeSummarizer(cfg().summarizer.model)}`);
+    }
+    footer(ctx);
+  });
+
+  pi.on("session_compact_failed", (event, ctx) => {
+    state.inFlight = false;
+    if (event.fromExtension) {
+      const why = event.aborted ? "aborted" : (event.errorMessage ?? "unknown error");
+      note(ctx, undefined, `fast compaction ${why}; pi's built-in compaction is handling it`);
+    }
+    footer(ctx);
+  });
+
+  // ── the fast summarizer ─────────────────────────────────────────────────────
+
+  pi.on("session_before_compact", async (event, ctx) => {
+    state.latestCtx = ctx;
+    const preparation = event.preparation;
+    const forced = (ctx as unknown as Record<string, unknown>)[FORCE_KEY] === true;
+    (ctx as unknown as Record<string, unknown>)[FORCE_KEY] = false;
+
+    const config = cfg();
+    // Our own trigger already has a compaction in flight: do not stack a second
+    // summarization on top of it. A user's manual /compact is not "in flight"
+    // from our side, so it still gets the fast summarizer.
+    if (state.inFlight && (event.reason === "threshold" || event.reason === "overflow")) {
+      note(ctx, undefined, "a compaction is already running; using pi's built-in summarizer");
+      return undefined;
+    }
+
+    if (!forced && !config.enabled) return undefined;
+    if (!forced && !isOptedInContext(ctx, config)) {
+      return undefined; // the active model is not managed: leave pi's behaviour alone
+    }
+
+    const candidates = summarizerChain(ctx, config);
+    const chain = [config.summarizer.model, ...config.summarizer.fallbacks].map((id) => id.toLowerCase());
+    if (candidates.length === 0) {
+      note(
+        ctx,
+        undefined,
+        `no summarizer resolves (${chain.join(", ")}) — falling back to pi's built-in compaction`,
+        "warning",
+      );
+      return undefined;
+    }
+
+    const allMessages = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
+    const conversationText = serializeConversation(convertToLlm(allMessages));
+    const budget = preparation.tokensBefore + config.summarizer.maxTokens + 4096;
+
+    for (const candidate of candidates) {
+      if (event.signal.aborted) return undefined;
+      const label = `${candidate.provider}/${candidate.id}`;
+
+      if (candidate.contextWindow < budget) {
+        note(
+          ctx,
+          undefined,
+          `${label} window ${formatTokens(candidate.contextWindow)} cannot hold ${formatTokens(budget)} tokens of summary input; trying the next summarizer`,
+          "warning",
+        );
+        continue;
+      }
+
+      state.inFlight = true;
+      const started = Date.now();
+      note(
+        ctx,
+        undefined,
+        `cold-start compaction: summarizing ${formatTokens(preparation.tokensBefore)} tokens on ${label}…`,
+      );
+
+      const timeout = withTimeout(event.signal, config.summarizer.timeoutMs);
+      try {
+        const response = await ctx.modelRegistry.complete(
+          candidate,
+          {
+            systemPrompt: buildSummarySystemPrompt({
+              previousSummary: preparation.previousSummary,
+              customInstructions: event.customInstructions,
+            }),
+            messages: [
+              {
+                role: "user",
+                content: [
+                  {
+                    type: "text",
+                    text: buildSummaryUserPrompt({
+                      conversationPlaceholder: conversationText,
+                      previousSummary: preparation.previousSummary,
+                      customInstructions: event.customInstructions,
+                    }),
+                  },
+                ],
+                timestamp: Date.now(),
+              },
+            ],
+          },
+          {
+            maxTokens: config.summarizer.maxTokens,
+            signal: mergeAbortSignals(event.signal, timeout.signal),
+            reasoning: config.summarizer.thinkingLevel as never,
+            cacheRetention: "none",
+            sessionId: uuidv7(),
+          },
+        );
+
+        const summary = textOf(response);
+        if (!isUsableSummary(summary)) {
+          note(
+            ctx,
+            undefined,
+            event.signal.aborted
+              ? `${label} produced no summary before the abort; deferring to pi's built-in compaction`
+              : `${label} returned an empty summary; trying the next summarizer`,
+            "warning",
+          );
+          if (event.signal.aborted) return undefined;
+          continue;
+        }
+
+        state.lastCompactionAt = Date.now();
+        state.decisions.push({
+          at: Date.now(),
+          tier: "A",
+          action: "compact",
+          detail: `summarized ${formatTokens(preparation.tokensBefore)} tokens on ${label} in ${Math.round((Date.now() - started) / 100) / 10}s`,
+          contextPercent: contextPercentOf(ctx),
+          model: label,
+        });
+        return {
+          compaction: {
+            summary,
+            firstKeptEntryId: preparation.firstKeptEntryId,
+            tokensBefore: preparation.tokensBefore,
+            usage: response.usage,
+            details: detailsFromFileOps(preparation.fileOps),
+          },
+        };
+      } catch (error) {
+        if (event.signal.aborted) return undefined;
+        const message = error instanceof Error ? error.message : String(error);
+        note(ctx, undefined, `${label} failed: ${message}`, "error");
+      } finally {
+        timeout.cleanup();
+        state.inFlight = false;
+      }
+    }
+
+    return undefined; // passthrough: pi's built-in compaction takes over
+  });
+
+  // ── commands ────────────────────────────────────────────────────────────────
+
+  pi.registerCommand("cold-start", {
+    description: "Cold-start compaction: status | on | off | forget",
+    getArgumentCompletions: (prefix: string) => complete(["status", "on", "off", "forget"], prefix),
+    handler: async (args: string, ctx: ExtensionCommandContext) => {
+      state.latestCtx = ctx;
+      const verb = args.trim().toLowerCase();
+      if (verb === "on" || verb === "off") {
+        const on = verb === "on";
+        const result = persist({ enabled: on });
+        state.config.enabled = on;
+        state.sessionOverrides = null;
+        footer(ctx);
+        say(
+          ctx,
+          `cold-start: ${on ? "enabled" : "disabled"}${result.ok ? ` (saved to ${result.path})` : ` — save failed: ${result.error}`}`,
+          result.ok ? "info" : "warning",
+        );
+        return;
+      }
+      if (verb === "forget") {
+        state.decisions.clear();
+        say(ctx, "cold-start: decision log cleared");
+        return;
+      }
+      if (verb !== "" && verb !== "status") {
+        say(ctx, "cold-start: unknown subcommand (status | on | off | forget)", "warning");
+        return;
+      }
+      say(ctx, statusReport(ctx, state, cfg()));
+    },
+  });
+
+  pi.registerCommand("cold-start-model", {
+    description: "Set the summarizer model: /cold-start-model <provider/id> [--temp]",
+    getArgumentCompletions: (prefix: string) => modelCompletions(ctxOf(state), prefix, cfg()),
+    handler: async (args: string, ctx: ExtensionCommandContext) => {
+      state.latestCtx = ctx;
+      const temp = /(^|\s)--temp(\s|$)/.test(args);
+      const id = args.replace(/(^|\s)--temp(\s|$)/g, " ").trim().toLowerCase();
+      const config = cfg();
+
+      if (id === "") {
+        const available = ctx.modelRegistry
+          .getAvailable()
+          .map((model) => `${qualifyModel(model) ?? model.id} (window ${formatTokens(model.contextWindow)})`)
+          .sort();
+        say(
+          ctx,
+          [`current summarizer: ${config.summarizer.model}`, ...available].join("\n"),
+        );
+        return;
+      }
+
+      const split = id.split("/");
+      if (split.length !== 2 || split[0] === "" || split[1] === "") {
+        say(ctx, `cold-start-model: "${id}" is not "provider/id"`, "warning");
+        return;
+      }
+      const found = ctx.modelRegistry.find(split[0] as string, split[1] as string);
+      if (found === undefined) {
+        say(ctx, `cold-start-model: "${id}" is not a model pi can resolve`, "warning");
+        return;
+      }
+      const usage = ctx.getContextUsage();
+      const window = found.contextWindow;
+      const fits = usage?.tokens === undefined || usage.tokens === null || usage.tokens === 0
+        ? true
+        : window >= usage.tokens + config.summarizer.maxTokens + 4096;
+
+      const next = { ...config.summarizer, model: id };
+      if (temp) {
+        state.sessionOverrides = { ...state.sessionOverrides, summarizer: next };
+      } else {
+        const result = persist({ summarizer: next });
+        state.config.summarizer = next;
+        if (!result.ok) say(ctx, `cold-start-model: save failed — ${result.error}`, "warning");
+      }
+      footer(ctx);
+      say(
+        ctx,
+        [
+          `cold-start: summarizer is now ${id} (window ${formatTokens(window)})${temp ? " [this session only]" : ""}`,
+          fits ? undefined : `warning: its window is small for this session's ${formatTokens(usage?.tokens ?? 0)} tokens; a larger one will be skipped in favour of the next fallback`,
+        ]
+          .filter((line): line is string => line !== undefined)
+          .join("\n"),
+      );
+    },
+  });
+
+  pi.registerCommand("cold-start-now", {
+    description: "Force a fast compaction now (bypasses opt-in and gates)",
+    handler: async (args: string, ctx: ExtensionCommandContext) => {
+      state.latestCtx = ctx;
+      const focus = args.trim();
+      (ctx as unknown as Record<string, unknown>)[FORCE_KEY] = true;
+      state.decisions.push({
+        at: Date.now(),
+        tier: "A",
+        action: "compact",
+        detail: "manual /cold-start-now",
+        contextPercent: contextPercentOf(ctx),
+        model: qualifyModelRef(toRef(ctx.model)),
+      });
+      const options: Parameters<ExtensionCommandContext["compact"]>[0] = {
+        onError: (error: Error) => {
+          state.inFlight = false;
+          say(ctx, `cold-start: manual compaction failed — ${error.message}`, "error");
+        },
+      };
+      if (focus !== "") options.customInstructions = focus;
+      ctx.compact(options);
+    },
+  });
+
+  // ── helpers ─────────────────────────────────────────────────────────────────
+
+  function persist(override: Partial<ColdStartConfig>): ReturnType<typeof persistConfig> {
+    return persistConfig({ ...state.config, ...override });
+  }
+
+  function record(evaluation: TriggerEvaluation, model: string | undefined): void {
+    state.decisions.push({
+      at: Date.now(),
+      tier: evaluation.tier,
+      action: evaluation.shouldCompact ? "compact" : "skip",
+      detail: evaluation.shouldCompact
+        ? (evaluation.reason ?? "triggered")
+        : (evaluation.skip?.detail ?? "skipped"),
+      hitRatio: evaluation.hitRatio,
+      promptTokens: evaluation.promptTokens,
+      contextPercent: evaluation.contextPercent,
+      model,
+    });
+  }
+
+  /** Quiet, opt-in-gated explanation of a skip (the decision log keeps the detail). */
+  function note(
+    ctx: ExtensionContext,
+    evaluation: TriggerEvaluation | undefined,
+    text?: string,
+    kind: "info" | "warning" | "error" = "info",
+  ): void {
+    const body = text ?? evaluation?.skip?.detail;
+    if (body === undefined) return;
+    notify(ctx, `cold-start: ${body}`, kind);
+  }
+
+  function fireCompaction(ctx: ExtensionContext, evaluation: TriggerEvaluation): void {
+    state.inFlight = true;
+    // pi's own compaction notice is terse; say why this one started, since a
+    // cross-lane summarizer makes the gateway swap engines mid-turn.
+    notify(ctx, `cold-start tier ${evaluation.tier}: ${evaluation.reason ?? "triggered"}`);
+    ctx.compact({
+      onComplete: () => {
+        state.inFlight = false;
+      },
+      onError: (error: Error) => {
+        state.inFlight = false;
+        say(ctx, `cold-start: compaction failed — ${error.message}`, "error");
+      },
+    });
+  }
+
+  function summarizeSummarizer(id: string): string {
+    const parts = id.split("/");
+    return parts.length === 2 ? `${parts[0]!.slice(0, 5)}/${parts[1]}` : id;
+  }
+
+  function ctxOf(s: State): ExtensionContext | undefined {
+    return s.latestCtx ?? undefined;
+  }
+}
+
+// ── pure helpers (module scope: shared by commands and handlers) ────────────
+
+function toRef(model: { provider?: string; id?: string } | undefined): ModelRef | undefined {
+  if (model === undefined || model.id === undefined) return undefined;
+  return { provider: String(model.provider ?? "unknown"), id: model.id };
+}
+
+function contextPercentOf(ctx: ExtensionContext): number | null {
+  const usage = ctx.getContextUsage();
+  if (usage === undefined || usage.percent === null) return null;
+  return usage.percent;
+}
+
+function elapsed(since: number | null): number | null {
+  return since === null ? null : Date.now() - since;
+}
+
+function isOptedInContext(ctx: ExtensionContext, config: ColdStartConfig): boolean {
+  return isOptedInGlob(qualifyModelRef(toRef(ctx.model)), config.optIn);
+}
+
+function summarizerChain(ctx: ExtensionContext, config: ColdStartConfig): Model<Api>[] {
+  const out: Model<Api>[] = [];
+  for (const id of [config.summarizer.model, ...config.summarizer.fallbacks]) {
+    const found = resolveModel(ctx, id);
+    if (found !== undefined && !out.some((m) => m.provider === found.provider && m.id === found.id)) {
+      out.push(found);
+    }
+  }
+  return out;
+}
+
+function resolveModel(ctx: ExtensionContext, id: string): Model<Api> | undefined {
+  const parts = id.toLowerCase().split("/");
+  if (parts.length !== 2 || parts[0] === "" || parts[1] === "") return undefined;
+  return ctx.modelRegistry.find(parts[0] as string, parts[1] as string);
+}
+
+function detailsFromFileOps(fileOps: {
+  read: Set<string>;
+  written: Set<string>;
+  edited: Set<string>;
+}): { readFiles: string[]; modifiedFiles: string[] } {
+  const modified = new Set<string>([...fileOps.written, ...fileOps.edited]);
+  return {
+    readFiles: [...fileOps.read].sort(),
+    modifiedFiles: [...modified].sort(),
+  };
+}
+
+function textOf(response: AssistantMessage): string | undefined {
+  const text = response.content
+    .filter((block: { type: string }): block is { type: "text"; text: string } => block.type === "text")
+    .map((block: { type: "text"; text: string }) => block.text)
+    .join("\n");
+  return text.trim() === "" ? undefined : text;
+}
+
+/** Structural union of two abort signals: aborts when either source aborts. */
+function mergeAbortSignals(a: AbortSignal, b: AbortSignal): AbortSignal {
+  const controller = new AbortController();
+  if (a.aborted || b.aborted) controller.abort();
+  a.addEventListener("abort", () => controller.abort(), { once: true });
+  b.addEventListener("abort", () => controller.abort(), { once: true });
+  return controller.signal;
+}
+
+/** Abort on the incoming signal or on the timeout, with listener cleanup. */
+function withTimeout(source: AbortSignal, ms: number): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const onAbort = (): void => controller.abort();
+  if (source.aborted) controller.abort();
+  else source.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), ms);
+  if (typeof timer === "object" && timer !== null && "unref" in timer) timer.unref();
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      source.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
+function complete(values: readonly string[], prefix: string): AutocompleteItemLike[] {
+  const p = prefix.trim().toLowerCase();
+  return values
+    .filter((value) => p === "" || value.startsWith(p))
+    .map((value) => ({ value, label: value }));
+}
+
+function modelCompletions(
+  ctx: ExtensionContext | undefined,
+  prefix: string,
+  config: ColdStartConfig,
+): AutocompleteItemLike[] {
+  if (ctx === undefined) return [];
+  const p = prefix.trim().toLowerCase();
+  return ctx.modelRegistry
+    .getAvailable()
+    .map((model) => qualifyModel(model) ?? model.id)
+    .filter((id) => p === "" || id.includes(p))
+    .map((id) => ({
+      value: id,
+      label: id,
+      ...(id === config.summarizer.model ? { description: "current summarizer" } : {}),
+    }));
+}
+
+function statusReport(ctx: ExtensionContext, state: State, config: ColdStartConfig): string {
+  const usage = ctx.getContextUsage();
+  const active = qualifyModelRef(toRef(ctx.model));
+  const armed = isOptedInGlob(active, config.optIn);
+  const last = state.decisions.latest(5);
+  const lines: string[] = [
+    `cold-start ${config.enabled ? "enabled" : "DISABLED"} · ${active ?? "no model"} ${armed ? "[armed]" : "[not opted in]"}`,
+    `tier A (model swap in): ${armed ? "armed" : "idle"}   tier B (measured cache miss)`,
+    `opt-in patterns: ${config.optIn.length === 0 ? "(none)" : config.optIn.join(", ")}`,
+    `min context ${formatThreshold(config.minContext)} · cold floor ${formatThreshold(config.coldFloor)} · noise floor ${formatTokens(config.minPromptTokens)} · cooldown ${Math.round(config.cooldownMs / 1000)}s · onRestore ${config.onRestore ? "yes" : "no"}`,
+    `summarizer ${config.summarizer.model} (thinking ${config.summarizer.thinkingLevel}, max ${formatTokens(config.summarizer.maxTokens)} tokens)${config.summarizer.fallbacks.length > 0 ? ` · fallbacks ${config.summarizer.fallbacks.join(", ")}` : ""}`,
+    `config ${configPath()}`,
+    `context ${usage === undefined || usage.percent === null ? "unknown" : `${usage.percent.toFixed(1)}% of ${formatTokens(usage.contextWindow)}`}`,
+    `last turn: ${state.lastAssistant === undefined ? "none observed" : `cache hit ${formatRatio(ratioOf(state.lastAssistant.usage))} of ${formatTokens(promptTokensOfLocal(state.lastAssistant.usage))} prompt tokens`}`,
+    `decisions: ${state.decisions.countByAction("compact")} compaction(s), ${state.decisions.countByAction("skip")} skip(s) in the log`,
+  ];
+  if (last.length > 0) {
+    lines.push("recent:");
+    for (const entry of last) {
+      const clock = formatClockTime(entry.at);
+      const ratio = entry.hitRatio === undefined ? "" : ` hit ${formatRatio(entry.hitRatio)}`;
+      lines.push(
+        `  ${clock} tier ${entry.tier} ${entry.action === "compact" ? "▶ compact" : "· skip"}${ratio} — ${entry.detail}`,
+      );
+    }
+  }
+  return lines.join("\n");
+}
+
+function formatClockTime(at: number): string {
+  const d = new Date(at);
+  const pad = (n: number): string => (n < 10 ? `0${n}` : String(n));
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function ratioOf(usage: UsageCounts): number | undefined {
+  const prompt = promptTokensOfLocal(usage);
+  return prompt > 0 ? Math.min(1, usage.cacheRead / prompt) : undefined;
+}
+
+function promptTokensOfLocal(usage: UsageCounts): number {
+  return usage.cacheRead + usage.input + usage.cacheWrite;
+}
+
+function thresholdMeets(threshold: Threshold, tokens: number): boolean {
+  return "tokens" in threshold ? tokens >= threshold.tokens : true;
+}
+
+// Referenced by the token-denominated minimum-context path; kept adjacent to the
+// gate helpers so both threshold forms stay in one place.
+void thresholdMeets;

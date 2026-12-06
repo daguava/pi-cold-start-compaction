@@ -1,0 +1,25 @@
+{
+  "name": "@daguava/pi-cold-start-compaction",
+  "version": "0.1.0",
+  "description": "Cold-start compaction for Pi Coding Agent: compacts a session on a fast local model exactly when its prompt cache is provably cold (model swap in, or a measured cache miss).",
+  "type": "module",
+  "license": "MIT",
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/",
+    "smoke": "node --import tsx smoke.mjs"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-agent-core": "^1.8.0",
+    "@earendil-works/pi-ai": "^1.8.0",
+    "@earendil-works/pi-coding-agent": "^1.5.0",
+    "@types/node": "^24",
+    "tsx": "^4",
+    "typescript": "^5"
+  }
+}

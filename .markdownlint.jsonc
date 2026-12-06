@@ -1,0 +1,5 @@
+// Scoped to this project's docs (SPEC.md, README.md).
+{
+  // Wide comparison/API tables can't be wrapped inside table rows.
+  "MD013": false
+}

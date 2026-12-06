@@ -1,0 +1,189 @@
+# pi-cold-start-compaction
+
+Compacts a Pi session **only when its prompt cache is provably cold**, and writes
+the summary on a fast local model instead of the slow conversation model.
+
+The problem it removes: a 400k-token session on a slow reasoning lane pays the
+full 400k prefill the moment its KV prefix is gone. Compacting down to ~20k first
+turns that into a 20k prefill, and the slow model never sees the 400k.
+
+It is a Pi-native extension. It needs no gateway, no engine endpoints, and no
+provider-specific API — everything it reads comes from Pi's own event and usage
+surface, so it works on any OpenAI-compatible lane.
+
+## When it fires
+
+Two triggers, separated by certainty. Both also require: extension enabled, the
+**active** model in the opt-in list, context at or above the minimum, no compaction
+in flight, and the cooldown elapsed.
+
+| Tier | Signal | Certainty |
+| --- | --- | --- |
+| **A — model swap** | `model_select` into an opted-in model. The new lane has zero KV for this conversation, so the full prefill is guaranteed. | Known *before* the expensive call |
+| **B — measured cache miss** | The finished turn reports (via `usage.cacheRead`) that a large prompt was re-prefilled. | Known one turn late; the next calls get the benefit |
+
+Swapping **away** from an opted-in model to one that is not opted in does nothing:
+the destination lane's cache cost is its own business, and compacting would throw
+away context you may still want.
+
+Idle time is deliberately **not** a trigger. Local engines keep a slot warm until
+it is evicted; there is no five-minute TTL to time against.
+
+## Install
+
+```bash
+git clone <your-fork>/pi-cold-start-compaction ~/Projects/pi-cold-start-compaction
+cd ~/Projects/pi-cold-start-compaction && npm install
+```
+
+Then add the entry point to `~/.pi/agent/settings.json`:
+
+```json
+{
+  "extensions": [
+    "/home/mitch/Projects/pi-cold-start-compaction/src/index.ts"
+  ]
+}
+```
+
+Restart the Pi session (a Pi WEB session daemon needs its next restart) so the
+new code is imported.
+
+## Configuration
+
+`~/.pi/agent/cold-start-compaction.json` — created on first persist. Defaults:
+
+```json
+{
+  "version": 1,
+  "enabled": true,
+  "models": {
+    "optIn": ["*deepseek*"]
+  },
+  "trigger": {
+    "minContext": { "percent": 20 },
+    "coldFloor": { "percent": 20 },
+    "minPromptTokens": 8000,
+    "cooldownMs": 60000,
+    "onRestore": false
+  },
+  "summarizer": {
+    "model": "bigwunkus-basalt/qwen4-35b-a3b-basalt-nvfp4",
+    "fallbacks": [],
+    "thinkingLevel": "low",
+    "maxTokens": 8192,
+    "timeoutMs": 180000
+  },
+  "retention": "pi",
+  "notify": true
+}
+```
+
+- `models.optIn` — patterns for the models whose sessions are managed. **The
+  opt-in list is the whole contract**: a model it does not match is never touched.
+  `*` is a wildcard matching any run of characters (including none), so
+  `"*deepseek*"` opts in every DeepSeek lane on every provider, and
+  `"bigwunkus-basalt/*"` covers one provider. A bare `provider/id` is an exact
+  match, so existing configs keep their behaviour. Matching is case-insensitive
+  and runs against `provider/id`; `*` alone (or `*/*`) is rejected as too broad,
+  and provider-only patterns are not supported.
+- `minContext` — do not compact a session that is too small to matter. Accepts
+  `{ "percent": n }` (portable) or `{ "tokens": n }` (absolute calibration).
+- `coldFloor` — Tier B's cold verdict. Percent form: cache-hit ratio below the
+  floor is cold. Token form: fewer cached tokens than the floor is cold.
+- `minPromptTokens` — noise floor. Small prompts have meaningless hit ratios.
+- `cooldownMs` — never two compactions back to back.
+- `onRestore` — include session restores in Tier A. A restore is **always** a cold
+  start (the slot lived in the previous process), so this is about scope, not
+  warmth: off, a session opened to be read is left alone and Tier B judges it after
+  its first turn.
+- A model swap is **always** treated as a cold prefix — cross-lane, same-model
+  re-selection, and restore alike. There is no "did the lane really change?" gate.
+- `summarizer` — the fast model that writes summaries, plus an ordered fallback
+  chain. A summarizer whose context window cannot hold the history is skipped in
+  favour of the next entry, then pi's built-in compaction.
+- `retention` — `"pi"` defers to your `compaction.keepRecentTokens` (Pi's own
+  retention policy). Nothing else is supported in v1.
+
+Environment overrides (highest precedence):
+`PI_COLD_START_ENABLED`, `PI_COLD_START_OPT_IN`, `PI_COLD_START_MIN_CONTEXT_PERCENT`,
+`PI_COLD_START_COLD_FLOOR_PERCENT`, `PI_COLD_START_COLD_FLOOR_TOKENS`,
+`PI_COLD_START_MIN_PROMPT_TOKENS`, `PI_COLD_START_COOLDOWN_MS`,
+`PI_COLD_START_ON_RESTORE`, `PI_COLD_START_SUMMARIZER`, `PI_COLD_START_NOTIFY`.
+
+Bad values never throw: they degrade to the default and print one warning.
+
+## Commands
+
+| Command | Effect |
+| --- | --- |
+| `/cold-start` | Status: armed/not-armed for the active model, gates, summarizer, last turn's cache-hit ratio, last five decisions |
+| `/cold-start on` / `off` | Toggle, persisted |
+| `/cold-start forget` | Clear the decision log |
+| `/cold-start-model` | List the models Pi can resolve, with context windows |
+| `/cold-start-model <provider/id>` | Set the summarizer (persisted; add `--temp` for this session only) |
+| `/cold-start-now [focus]` | Force one fast compaction, bypassing opt-in and gates. `focus` becomes extra summariser instructions |
+
+The status footer shows `❄ cold-start armed · qwen4/… · floor 20%` while enabled.
+
+## What the summary looks like
+
+Seven fixed sections, iterative (a later compaction folds the previous summary in
+rather than nesting it):
+
+```text
+Goal
+Constraints & Preferences
+Progress            (Done / In Progress / Blocked, with evidence)
+Key Decisions
+Files               (read, modified)
+Next Steps
+Critical Context    (paths, commands, service names, ports, token counts, verbatim errors)
+```
+
+It is returned as ordinary compaction content, so resume, branch navigation,
+`/tree`, and Pi's file tracking all keep working. The file lists come from Pi's
+own extracted file operations, not from the model.
+
+## Failure behaviour
+
+The summariser is an optimisation, never a dependency. Every path below returns
+`undefined` and Pi's built-in compaction runs instead:
+
+- summarizer (and every fallback) unresolvable
+- summarizer context window too small for the history
+- request error, timeout, user abort
+- empty summary
+
+Compaction itself is never cancelled and the handler never throws.
+
+## One visible cost: cross-lane summarisation
+
+If your session runs on DeepSeek and the summarizer is a Qwen4 lane, the gateway
+swaps engines to serve the summary, which discards the DeepSeek slot. That is
+acceptable — compaction rewrites the prefix, so that prefix was worthless — but it
+is visible in the log, and on same-lane sessions it does not happen at all.
+
+## Coexistence with pi-idle-compact
+
+Both can be enabled. `pi-idle-compact` compacts an idle session that is close to
+the context wall (default 75% after 3 minutes idle). This one compacts at swaps and
+at measured cache misses, generally below that. The cooldown in each prevents
+back-to-back work; if a compaction entry appeared within the cooldown, both skip.
+
+## Development
+
+```bash
+npx tsc --noEmit          # typecheck against the Pi SDK types
+node --import tsx --test test/
+npm run smoke             # drives the real module with a stub pi API: no inference
+```
+
+`src/index.ts` is the only file that touches the Pi API. `src/cold.ts`
+(trigger arithmetic, gates, decision log), `src/prompt.ts` (summary schema) and
+`src/config.ts` (load/validate/persist) are pure and unit-tested. See `SPEC.md`
+for the design, the validated API facts, and the test plan.
+
+## Licence
+
+MIT
