@@ -11,7 +11,7 @@ It is a Pi-native extension. It needs no gateway, no engine endpoints, and no
 provider-specific API — everything it reads comes from Pi's own event and usage
 surface, so it works on any OpenAI-compatible lane.
 
-### What it touches — nothing outside the extension contract
+## What it touches — nothing outside the extension contract
 
 - Imports only public package roots (`@earendil-works/pi-coding-agent`,
   `pi-ai`, `pi-agent-core`) and Node built-ins. No deep `dist/` imports, no
