@@ -61,7 +61,7 @@ new code is imported.
     "optIn": ["*deepseek*"]
   },
   "trigger": {
-    "minContext": { "percent": 20 },
+    "minContext": { "tokens": 50000 },
     "coldFloor": { "percent": 20 },
     "minPromptTokens": 8000,
     "cooldownMs": 60000,
@@ -88,12 +88,17 @@ new code is imported.
   anchored to `provider/id`; a pattern **without** one is a model-id pattern
   tested against the bare id, which is why `*deepseek*` needs no provider part.
   Matching is case-insensitive. Over-broad entries are refused at load with a
-  warning: `*`, `*/*`, `**`, `*a*`, and `*/d*` (a wildcarded provider with an
-  all-wildcard id). Full rules in SPEC.md §6.1.
+  warning: `*`, `*/*`, `**`, and `*a*` (too few literal characters). `*/d*` is
+  fine — its id part pins a literal. Full rules in SPEC.md §6.1.
 - `minContext` — do not compact a session that is too small to matter. Accepts
-  `{ "percent": n }` (portable) or `{ "tokens": n }` (absolute calibration).
-- `coldFloor` — Tier B's cold verdict. Percent form: cache-hit ratio below the
-  floor is cold. Token form: fewer cached tokens than the floor is cold.
+  `{ "percent": n }` or `{ "tokens": n }`; the default is **50,000 tokens**, because
+  a percent floor is meaningless on a wide window (20% of a 1M-token DeepSeek lane is
+  209,715 tokens, far past where a cold re-prefill hurts). Env:
+  `PI_COLD_START_MIN_CONTEXT_PERCENT` or `PI_COLD_START_MIN_CONTEXT_TOKENS`.
+- `coldFloor` — Tier B's cold verdict, default `{ "percent": 20 }`. Percent form:
+  cache-hit ratio below the floor is cold (a ratio does not scale with the window,
+  which is why percent is right here). Token form: fewer cached tokens than the
+  floor is cold.
 - `minPromptTokens` — noise floor. Small prompts have meaningless hit ratios.
 - `cooldownMs` — never two compactions back to back.
 - `onRestore` — include session restores in Tier A. A restore is **always** a cold

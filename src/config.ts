@@ -64,8 +64,11 @@ export const CONFIG_VERSION = 1;
 export const DEFAULTS: ColdStartConfig = {
   version: CONFIG_VERSION,
   enabled: true,
-  optIn: ["bigwunkus-basalt/deepseek-v4.1-flash-basalt-iq2xxs"],
-  minContext: { percent: 20 },
+  optIn: ["*deepseek*"],
+  // A percent floor is meaningless on a 1M-token window: 20% there means 209,715
+  // tokens of context before anything may fire. A token floor is portable across
+  // window sizes, which is why it is the default; percent stays supported.
+  minContext: { tokens: 50_000 },
   coldFloor: { percent: 20 },
   minPromptTokens: 8000,
   cooldownMs: 60_000,
@@ -106,7 +109,12 @@ export const THINKING_LEVELS: readonly string[] = [
   "max",
 ];
 
-export function configPath(): string {
+/** Path override for isolation (tests, smoke harnesses, alternate profiles). */
+export const CONFIG_PATH_ENV = "PI_COLD_START_CONFIG";
+
+export function configPath(env: Record<string, string | undefined> = process.env): string {
+  const override = env[CONFIG_PATH_ENV];
+  if (override !== undefined && override.trim() !== "") return override.trim();
   return path.join(os.homedir(), ".pi", "agent", "cold-start-compaction.json");
 }
 
@@ -416,6 +424,16 @@ export function applyEnv(
         percent: Math.min(MIN_CONTEXT_PERCENT_MAX, Math.max(MIN_CONTEXT_PERCENT_MIN, v)),
       };
     } else warnings.push(`PI_COLD_START_MIN_CONTEXT_PERCENT=${minPct} is not a number — ignoring`);
+  }
+
+  const minTokens = env.PI_COLD_START_MIN_CONTEXT_TOKENS;
+  if (minTokens !== undefined && minTokens !== "") {
+    const v = Number(minTokens);
+    if (Number.isFinite(v)) {
+      config.minContext = {
+        tokens: Math.min(THRESHOLD_TOKENS_MAX, Math.max(THRESHOLD_TOKENS_MIN, Math.round(v))),
+      };
+    } else warnings.push(`PI_COLD_START_MIN_CONTEXT_TOKENS=${minTokens} is not a number — ignoring`);
   }
 
   const floorPct = env.PI_COLD_START_COLD_FLOOR_PERCENT;

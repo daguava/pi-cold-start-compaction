@@ -129,11 +129,15 @@ describe("defaults when no config file exists (SPEC §6)", () => {
   test("the documented default values are the SPEC §6 ones", () => {
     assert.equal(DEFAULTS.version, 1);
     assert.equal(DEFAULTS.enabled, true);
-    assert.deepEqual(DEFAULTS.minContext, { percent: 20 });
+    assert.deepEqual(
+      DEFAULTS.minContext,
+      { tokens: 50_000 },
+      "a token floor: 20% of a 1M window is 209,715 tokens, far too late to fire",
+    );
     assert.deepEqual(DEFAULTS.coldFloor, { percent: 20 });
     assert.equal(DEFAULTS.minPromptTokens, 8_000);
     assert.equal(DEFAULTS.cooldownMs, 60_000);
-    assert.equal(DEFAULTS.onRestore, false, "a restored slot may still be warm");
+    assert.equal(DEFAULTS.onRestore, false, "restores are excluded as a scope choice, not a warmth claim");
     assert.equal(DEFAULTS.summarizer.thinkingLevel, "low");
     assert.deepEqual(DEFAULTS.summarizer.fallbacks, []);
     assert.equal(DEFAULTS.retention, "pi");
@@ -146,7 +150,7 @@ describe("defaults when no config file exists (SPEC §6)", () => {
     a.minContext = { percent: 90 };
     const b = loadMissing().config;
     assert.deepEqual(b.optIn, DEFAULTS.optIn);
-    assert.deepEqual(b.minContext, { percent: 20 });
+    assert.deepEqual(b.minContext, DEFAULTS.minContext);
   });
 });
 

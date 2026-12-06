@@ -165,6 +165,7 @@ export default function (pi: ExtensionAPI): void {
       previousModel: toRef(event.previousModel ?? undefined),
       source: event.source,
       contextPercent: contextPercentOf(ctx),
+      contextTokens: contextTokensOf(ctx),
       inFlight: state.inFlight,
       sinceLastCompactionMs: elapsed(state.lastCompactionAt),
     });
@@ -196,6 +197,7 @@ export default function (pi: ExtensionAPI): void {
       model: toRef(ctx.model),
       usage: assistant.usage,
       contextPercent: contextPercentOf(ctx),
+      contextTokens: contextTokensOf(ctx),
       inFlight: state.inFlight,
       sinceLastCompactionMs: elapsed(state.lastCompactionAt),
       modelChangedSinceLastMessage:
@@ -553,6 +555,18 @@ function contextPercentOf(ctx: ExtensionContext): number | null {
   const usage = ctx.getContextUsage();
   if (usage === undefined || usage.percent === null) return null;
   return usage.percent;
+}
+
+/**
+ * Absolute context tokens, required by a token-form minContext. Prefers Pi's own
+ * count and derives it from the window when only a percentage is available.
+ */
+function contextTokensOf(ctx: ExtensionContext): number | null {
+  const usage = ctx.getContextUsage();
+  if (usage === undefined) return null;
+  if (usage.tokens !== null && usage.tokens > 0) return usage.tokens;
+  if (usage.percent === null || usage.contextWindow <= 0) return null;
+  return Math.round((usage.percent / 100) * usage.contextWindow);
 }
 
 function elapsed(since: number | null): number | null {

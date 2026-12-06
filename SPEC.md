@@ -199,7 +199,7 @@ bad file degrades to defaults and never throws.
     ]
   },
   "trigger": {
-    "minContext": { "percent": 20 },
+    "minContext": { "tokens": 50000 },
     "coldFloor": { "percent": 20 },
     "minPromptTokens": 8000,
     "cooldownMs": 60000,
@@ -217,8 +217,13 @@ bad file degrades to defaults and never throws.
 }
 ```
 
-`minContext` and `coldFloor` accept `{ "percent": n }` or `{ "tokens": n }`:
-percent for portability, tokens for absolute calibration on one machine. `retention:
+`minContext` and `coldFloor` accept `{ "percent": n }` or `{ "tokens": n }`, and
+**tokens is the default for `minContext`** because a percent floor is meaningless on
+a wide window: 20% of a 1M-token DeepSeek lane is 209,715 tokens of context before
+anything may fire, which is far past the point where a cold re-prefill hurts. The
+default is `{ "tokens": 50000 }`, calibrated against a real 166k-token cold swap.
+`coldFloor` stays a percent: it is a ratio of one call's prompt, which does not
+scale with the window. `retention:
 "pi"` keeps `firstKeptEntryId` from the preparation (your `keepRecentTokens: 20000`);
 `{ "tokens": n }` is reserved for a later override and rejected in v1. Writes are
 atomic (temp file + rename) and touch only this file, never `settings.json`.

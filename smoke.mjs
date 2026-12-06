@@ -109,6 +109,14 @@ const makeCtx = (m, percent = 35, overrides = {}) => {
 
 const compactCalls = [];
 
+// Isolate state: this harness fires /cold-start on|off and /cold-start-model, which
+// PERSIST. Point the extension at a throwaway config so a run never rewrites the
+// operator's real file.
+import { mkdtempSync } from "node:fs";
+import os from "node:os";
+const scratch = mkdtempSync(path.join(os.tmpdir(), "cold-start-smoke-"));
+process.env.PI_COLD_START_CONFIG = path.join(scratch, "cold-start-compaction.json");
+
 const api = makeApi();
 // Rapid-fire event tests need the cooldown gate open; real runs keep the default.
 process.env.PI_COLD_START_COOLDOWN_MS = "0";
@@ -223,9 +231,13 @@ await fire(
     toolResults: [],
     message: assistantMessage({ input: 120_000, output: 200, cacheRead: 0, cacheWrite: 0 }, DEEPSEEK),
   },
-  makeCtx(DEEPSEEK, 5),
+  makeCtx(DEEPSEEK, 2),
 );
-check("small context is below the minimum", compactCalls.length === 0, JSON.stringify({ calls: compactCalls.length }));
+check(
+  "small context is below the 50k token minimum",
+  compactCalls.length === 0,
+  JSON.stringify({ calls: compactCalls.length }),
+);
 
 // ── 8. passthrough: session_before_compact with an uncallable summarizer ─
 const ctx8 = makeCtx(DEEPSEEK);
