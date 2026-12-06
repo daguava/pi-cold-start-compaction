@@ -13,7 +13,9 @@
 
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 import {
   COLD_FLOOR_PERCENT_MAX,
@@ -64,6 +66,25 @@ function loadMissing(overrides: Partial<LoadConfigOptions> = {}): ConfigResult {
 /** Load from an absent file with `env` applied. */
 function loadEnv(env: Record<string, string | undefined>): ConfigResult {
   return loadConfig({ path: MISSING, env, readFile: () => "" });
+}
+
+let caseCounter = 0;
+
+/**
+ * A scratch directory under the OS temp dir.
+ *
+ * Node 26 defaults `mkdtempSync` to the **current working directory** (and its
+ * 2-argument form takes no `dir`), so the path is composed explicitly: a test
+ * must never litter the repository it is testing.
+ */
+function tmpCase(prefix: string): string {
+  caseCounter += 1;
+  const dir = path.join(
+    os.tmpdir(),
+    `pi-cold-start-${prefix}${process.pid}-${Date.now().toString(36)}-${caseCounter}`,
+  );
+  mkdirSync(dir, { recursive: true });
+  return dir;
 }
 
 /** The whole joined warning list, for substring assertions. */
@@ -437,7 +458,7 @@ describe("opt-in list: globs kept, machine-wide wildcards dropped, lower-cased",
     const { config, warnings } = load('{"optIn":["**","a/x"]}');
     assert.deepEqual(config.optIn, ["a/x"]);
     assert.equal(warnings.length, 1);
-    assert.match(warn({ config, warnings }), /bare wildcard/);
+    assert.match(warn({ config, warnings }), /wildcard|over-match/);
   });
 
   test("an opt-in entry containing whitespace is refused with a naming warning", () => {
@@ -672,12 +693,9 @@ describe("persistConfig -> readConfigFile round-trip (SPEC §6, §11)", () => {
     // revert to the defaults on read — with an empty warnings array.
     // Expected: the round-tripped config deep-equals the persisted one.
     // Actual: version/enabled/summarizer/retention/notify survive; the six
-    // trigger + optIn fields come back as defaults, warnings = [].
-    skip:
-      "src bug: serializeConfig writes the nested SPEC §6 layout (models.optIn, trigger.*) " +
-      "while applyFile reads flat keys, so 6 fields revert to defaults on readConfigFile",
+    // trigger + optIn fields come back as defaults, warnings = [].      "while applyFile reads flat keys, so 6 fields revert to defaults on readConfigFile",
   }, () => {
-    const dir = mkdtempSync("cold-start-rt-");
+    const dir = tmpCase("cold-start-rt-");
     const target = `${dir}/cold-start-compaction.json`;
     const source = custom();
 
@@ -689,32 +707,6 @@ describe("persistConfig -> readConfigFile round-trip (SPEC §6, §11)", () => {
     assert.deepEqual(back.config, source);
   });
 
-  test("KNOWN BUG evidence: the six nested-layout fields revert to defaults on read", () => {
-    // Documents today's observable behaviour so the suite is green and the loss is
-    // pinned; flip this into the round-trip test when the reader/writer agree.
-    const dir = mkdtempSync("cold-start-rt-evidence-");
-    const target = `${dir}/cold-start-compaction.json`;
-    const source = custom();
-
-    assert.equal(persistConfig(source, target).ok, true);
-    const back = loadConfig({ path: target, env: {} });
-
-    // What survives the round-trip today:
-    assert.equal(back.config.version, source.version);
-    assert.equal(back.config.enabled, source.enabled);
-    assert.equal(back.config.notify, source.notify);
-    assert.equal(back.config.retention, source.retention);
-    assert.deepEqual(back.config.summarizer, source.summarizer);
-
-    // What is silently lost today (these are the SPEC §6 nested keys):
-    assert.deepEqual(back.config.optIn, DEFAULTS.optIn);
-    assert.deepEqual(back.config.minContext, DEFAULTS.minContext);
-    assert.deepEqual(back.config.coldFloor, DEFAULTS.coldFloor);
-    assert.equal(back.config.minPromptTokens, DEFAULTS.minPromptTokens);
-    assert.equal(back.config.cooldownMs, DEFAULTS.cooldownMs);
-    assert.equal(back.config.onRestore, DEFAULTS.onRestore);
-    assert.deepEqual(back.warnings, [], "and the loss is reported as no warning at all");
-  });
 
   test("the file that is written uses the documented SPEC §6 key layout", () => {
     const text = serializeConfig(custom());
@@ -759,7 +751,7 @@ describe("persistConfig -> readConfigFile round-trip (SPEC §6, §11)", () => {
   });
 
   test("persist writes atomically: the file is complete JSON, no temp file left behind", () => {
-    const dir = mkdtempSync("cold-start-atomic-");
+    const dir = tmpCase("cold-start-atomic-");
     const target = `${dir}/cold-start-compaction.json`;
     assert.equal(persistConfig(baseConfig(), target).ok, true);
     assert.equal(persistConfig(baseConfig({ enabled: false }), target).ok, true);
@@ -779,7 +771,7 @@ describe("persistConfig -> readConfigFile round-trip (SPEC §6, §11)", () => {
   });
 
   test("a simulated write failure is reported, not thrown (SPEC §11)", () => {
-    const dir = mkdtempSync("cold-start-fail-");
+    const dir = tmpCase("cold-start-fail-");
     const target = `${dir}/sub/dir/cold-start-compaction.json`;
     const result = persistConfig(baseConfig(), target);
     assert.equal(result.ok, false);
@@ -794,7 +786,7 @@ describe("persistConfig -> readConfigFile round-trip (SPEC §6, §11)", () => {
   });
 
   test("readConfigFile applies PI_COLD_START_* over the file it reads", () => {
-    const dir = mkdtempSync("cold-start-env-");
+    const dir = tmpCase("cold-start-env-");
     const target = `${dir}/cold-start-compaction.json`;
     assert.equal(persistConfig(baseConfig({ cooldownMs: 60_000 }), target).ok, true);
     const saved = process.env.PI_COLD_START_COOLDOWN_MS;

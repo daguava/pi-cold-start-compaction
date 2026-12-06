@@ -201,9 +201,25 @@ function parseOptInList(raw: unknown, warnings: string[], key: string): string[]
       warnings.push(`"${key}" entry "${item}" contains whitespace — skipped`);
       continue;
     }
-    if (v.replace(/\*/g, "") === "") {
-      warnings.push(`"${key}" entry "${item}" is a bare wildcard and would match every model — skipped`);
+    if (typeof v === "string" && v.replace(/[*/]/g, "") === "") {
+      warnings.push(
+        `"${key}" entry "${item}" is nothing but wildcards and separators and would match every model — skipped`,
+      );
       continue;
+    }
+    if (typeof v === "string") {
+      const lastSlash = v.lastIndexOf("/");
+      const providerPart = lastSlash === -1 ? "" : v.slice(0, lastSlash);
+      const idPart = lastSlash === -1 ? v : v.slice(lastSlash + 1);
+      const literalMass = idPart.replace(/[*]/g, "").length;
+      const sweepNeedsLiteralProvider =
+        literalMass === 0 && (lastSlash === -1 || providerPart.replace(/[*]/g, "") === "");
+      if (sweepNeedsLiteralProvider || (lastSlash === -1 && literalMass < 3)) {
+        warnings.push(
+          `"${key}" entry "${item}" pins down too few literal characters in the model-id part and would over-match — skipped`,
+        );
+        continue;
+      }
     }
     if (!out.includes(v)) out.push(v);
   }
@@ -226,6 +242,26 @@ function parseBoundedInt(
   return undefined;
 }
 
+/**
+ * The persisted file groups keys into `models` and `trigger` (SPEC §6) while the
+ * parser reads them flat. Merge the grouped form back into one flat document so a
+ * file this extension wrote reloads intact; a flat document passes through
+ * unchanged, so hand-written flat configs keep working.
+ */
+function unwrapConfigSections(file: Record<string, unknown>): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...file };
+  for (const section of ["models", "trigger"] as const) {
+    const raw = file[section];
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) continue;
+    for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+      merged[key] = value;
+    }
+  }
+  delete merged.models;
+  delete merged.trigger;
+  return merged;
+}
+
 /** Apply the JSON file's contents over `config`, pushing warnings for bad values. */
 export function applyFile(
   parsed: unknown,
@@ -236,7 +272,7 @@ export function applyFile(
     warnings.push("config file is not a JSON object — using defaults");
     return;
   }
-  const file = parsed as Record<string, unknown>;
+  const file = unwrapConfigSections(parsed as Record<string, unknown>);
 
   const enabled = parseBool(file.enabled);
   if (enabled !== undefined) config.enabled = enabled;

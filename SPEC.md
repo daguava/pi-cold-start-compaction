@@ -225,28 +225,37 @@ atomic (temp file + rename) and touch only this file, never `settings.json`.
 
 ### 6.1 Opt-in patterns
 
-Each `optIn` entry is matched against the lower-cased `provider/id` of the active
-model, and is compared **case-insensitively on both sides**:
+Each `optIn` entry is a glob, compared **case-insensitively**, against one of two
+forms of the active model:
+
+- a pattern **containing a slash** is anchored to the qualified `provider/id`
+- a pattern **without a slash** is a model-id pattern, tested against the bare id,
+  which is why `*deepseek*` needs no provider part to cover every DeepSeek lane
 
 | Entry | Matches |
 | --- | --- |
-| `bigwunkus-basalt/deepseek-v4.1-flash-basalt-iq2xxs` | that model only (exact id) |
-| `*deepseek*` | any model whose qualified id contains `deepseek`, including at the very start or end (`*` matches zero characters) |
-| `bigwunkus-basalt/*` | every model on that provider |
+| `bigwunkus-basalt/deepseek-v4.1-flash-basalt-iq2xxs` | that lane only (exact) |
+| `*deepseek*` | every provider's `deepseek...` id, including one with **zero** characters before the word |
+| `bigwunkus-basalt/*` | every model on that provider (a sweep needs a literal provider) |
 | `sparkus-xolotl/deepseek*` | DeepSeek ids on that provider, any suffix |
+| `*/deepseek*` | DeepSeek ids on **any** provider, written qualified |
 
 Rules:
 
-- `*` is the only wildcard. It matches any run of characters, **including none**.
-  `*deepseek*` therefore matches `deepseek-v4.1-flash-iq2xxs` with nothing before
-  the word.
+- `*` is the only wildcard, matching any run of characters **including none**.
 - Everything else is literal: `.`, `-`, `+` and regex metacharacters are escaped, so
-  a model id containing a dot cannot widen the match.
-- Anchored at both ends: the pattern must cover the whole `provider/id`.
-- A bare id with no `*` is an exact id match, so existing configs behave identically.
-- Entries with no `/`, entries containing whitespace, and pure-wildcard entries
-  (`*`, `*/*`, `**`) are rejected at load with a warning. Pi's `model_select`
-  payload carries no display name, so a provider-only pattern is not supported.
+  a model id containing a dot cannot widen the match (`deepseek.` does not match
+  `deepseekX`).
+- Anchored at both ends of the form it is tested against.
+- A bare id with no `*` is an exact match, so pre-wildcard configs behave identically.
+- **Over-matcher guard.** A pattern must be able to name a finite set, so these are
+  rejected at load with a warning naming the entry: any pattern containing
+  whitespace; one with no literal characters left after stripping `*` and `/`
+  (`*`, `*/*`, `**`); an all-wildcard id sitting behind an all-wildcard provider
+  (which is why `*/*` is refused while `bigwunkus-basalt/*` is a legitimate sweep —
+  the former names every model on the machine); and an unqualified pattern that
+  pins fewer than three literal characters (`*a*` is refused, `*deepseek*` is fine),
+  since an unqualified pattern is tested against every provider's ids.
 - Compiled patterns are cached per string; matching is a regex test on a
   lower-cased string, run a handful of times per turn.
 - The **summarizer** list stays exact (`provider/id`). A wildcard there would
@@ -318,12 +327,19 @@ Unit (pure, no Pi runtime):
 - Gate table: each of enabled, opt-in, minContext, cooldown, in-flight independently
   blocks; all-pass fires exactly once.
 - Opt-in patterns: `*deepseek*` matches `bigwunkus-basalt/deepseek-v4.1-flash-basalt-iq2xxs`,
-  `sparkus-xolotl/deepseek-v4.1-flash-iq1m`, and a leading-position
-  `deepseek-x` (zero characters before the word); `*` and `*/*` are rejected at load;
-  `bigwunkus-basalt/*` matches every model on that provider and none on another;
-  `deepseek.` does not match `deepseekX` (metacharacters are literal);
-  exact ids still match exactly and case-insensitively; the same model matched via
-  a pattern fires Tier A exactly like one matched exactly.
+  `sparkus-xolotl/deepseek-v4.1-flash-iq1m`, and a leading-position `deepseek-x`
+  (zero characters before the word); `*`, `*/*`, `**` and `*a*` are rejected at load
+  while `*deepseek*` is accepted; `bigwunkus-basalt/*` sweeps that provider and
+  nothing else, and `*/*` is refused; `deepseek.` does not match `deepseekX`
+  (metacharacters are literal); exact ids still match exactly and
+  case-insensitively; a model matched through a pattern fires Tier A exactly like
+  one matched exactly; `*/d*` is accepted (its id part pins a literal) while `*/*`
+  is refused.
+- Config round-trip: `persistConfig` → `readConfigFile` returns every field,
+  including the grouped `models` / `trigger` keys (the reader merges the grouped
+  layout that the writer emits; a hand-written flat document keeps working).
+- Tier B mid-run lane change: with the flag set, a *warm* turn fires; without it the
+  same turn is a `warm` skip.
 - Restore source skipped by default, fires with `onRestore: true`.
 - Re-selecting the **same** model fires Tier A (a re-selection is a cold prefix, not
   a no-op), and fires with a reason worded as a re-selection, not a switch.

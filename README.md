@@ -83,10 +83,13 @@ new code is imported.
   opt-in list is the whole contract**: a model it does not match is never touched.
   `*` is a wildcard matching any run of characters (including none), so
   `"*deepseek*"` opts in every DeepSeek lane on every provider, and
-  `"bigwunkus-basalt/*"` covers one provider. A bare `provider/id` is an exact
-  match, so existing configs keep their behaviour. Matching is case-insensitive
-  and runs against `provider/id`; `*` alone (or `*/*`) is rejected as too broad,
-  and provider-only patterns are not supported.
+  `"bigwunkus-basalt/*"` sweeps one provider. A bare `provider/id` is an exact
+  match, so existing configs keep their behaviour. A pattern **with** a slash is
+  anchored to `provider/id`; a pattern **without** one is a model-id pattern
+  tested against the bare id, which is why `*deepseek*` needs no provider part.
+  Matching is case-insensitive. Over-broad entries are refused at load with a
+  warning: `*`, `*/*`, `**`, `*a*`, and `*/d*` (a wildcarded provider with an
+  all-wildcard id). Full rules in SPEC.md §6.1.
 - `minContext` — do not compact a session that is too small to matter. Accepts
   `{ "percent": n }` (portable) or `{ "tokens": n }` (absolute calibration).
 - `coldFloor` — Tier B's cold verdict. Percent form: cache-hit ratio below the

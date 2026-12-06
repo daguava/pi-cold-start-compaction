@@ -328,25 +328,16 @@ describe("model change between assistant messages (SPEC §3.2) — forces cold; 
     assertSkips(tierB({ usage: WARM_USAGE, modelChangedSinceLastMessage: false }), "warm");
   });
 
-  test("modelChangedSinceLastMessage: true forces cold in Tier B", {
-    // KNOWN SOURCE BUG — src/cold.ts:354 returns the `!verdict.cold` skip at line
-    // 354 *before* the forced-cold branch at line 371, so the flag can never turn a
-    // warm turn into a fire. SPEC §3.2 orders it the other way:
-    //   if modelChangedSince(previousAssistantMessage) -> cold = true
-    //   if !cold -> skip
-    // Expected: shouldCompact true. Actual: skip kind "warm". Not edited (rule 4).
-    skip:
-      "src bug: src/cold.ts:354 skips on !verdict.cold before the forced-cold branch at :371; " +
-      "SPEC §3.2 forces cold first — expected shouldCompact=true, got skip 'warm'",
-  }, () => {
+  test("modelChangedSinceLastMessage: true forces cold in Tier B", () => {
+    // SPEC §3.2: a lane change between assistant messages means the engine
+    // prefilled the whole prefix, so the call is cold whatever the ratio reports.
     assertFires(tierB({ usage: WARM_USAGE, modelChangedSinceLastMessage: true }));
   });
 
-  test("current behaviour of the flag (regression lock, flip with the fix): it only annotates an already-cold turn", () => {
-    // Documents today's observable behaviour so the suite is green, and pins the
-    // evidence for the report: the flag is a no-op on a warm turn.
-    assertSkips(tierB({ usage: WARM_USAGE, modelChangedSinceLastMessage: true }), "warm");
+  test("a lane change forces cold on a warm turn and annotates an already-cold one", () => {
+    assertFires(tierB({ usage: WARM_USAGE, modelChangedSinceLastMessage: true }));
     assertFires(tierB({ usage: COLD_USAGE, modelChangedSinceLastMessage: true }));
+    assert.match(tierB({ usage: WARM_USAGE, modelChangedSinceLastMessage: true }).reason ?? "", /model changed mid-run/);
   });
 });
 
@@ -625,21 +616,23 @@ describe("opt-in glob matcher — isOptedInGlob / compileOptInPattern / invalidO
     assert.ok(compileOptInPattern("*deepseek*") instanceof RegExp);
   });
 
-  test('"*/*" is refused as a machine-wide opt-in', {
-    // KNOWN SOURCE BUG — src/cold.ts:173-174. The comment says
-    //   "*", "*/*", "**": matches every model on the machine. Refuse it.
-    // but the guard strips only "*", so "*/*" reduces to "/" (non-empty) and is
-    // ACCEPTED, compiling to /^.*\/.*$/i — which matches every "provider/id".
-    // src/config.ts:204 repeats the same guard, so "*/*" also passes file/env
-    // validation with no warning.
-    // Expected: invalidOptInPatterns reports "*/*"; compileOptInPattern -> null.
-    // Actual: reported list omits "*/*"; compileOptInPattern -> /^.*\/.*$/i.
-    skip:
-      "src bug: src/cold.ts:174 strips only '*', so '*/*' is accepted as /^.*\\/.*$/i " +
-      "(matches every provider/id) instead of being refused; src/config.ts:204 has the same gap",
-  }, () => {
+  test("the over-matcher guard: sweeps need a literal provider, id families need literals", () => {
+    assert.equal(compileOptInPattern("bigwunkus-basalt/*") instanceof RegExp, true, "a sweep behind a literal provider is fine");
+    assert.equal(compileOptInPattern("*/deepseek*") instanceof RegExp, true, "a qualified id family is fine");
+    assert.equal(compileOptInPattern("*/*"), null, "a wildcarded provider with an all-wildcard id is machine-wide");
+    assert.equal(compileOptInPattern("*/d*") instanceof RegExp, true, "the id part pins a literal, so it is an id family");
+    assert.equal(compileOptInPattern("*deepseek*") instanceof RegExp, true, "the documented id-family form");
+    assert.equal(compileOptInPattern("*a*"), null, "an unqualified pattern needs real literal mass");
+    assert.equal(compileOptInPattern("**"), null);
+    assert.equal(isOptedInGlob(QWEN, ["bigwunkus-basalt/*"]), true);
+    assert.equal(isOptedInGlob("sparkus-llama/qwen-3.8-27b-q4k", ["bigwunkus-basalt/*"]), false);
+  });
+
+  test('"*/*" is refused as a machine-wide opt-in', () => {
+    // The guard strips wildcards and separators together, so "*/*" reduces to nothing.
     assert.deepEqual(invalidOptInPatterns(["*", "*/*", "a b/c", "*deepseek*"]), ["*", "*/*", "a b/c"]);
     assert.equal(compileOptInPattern("*/*"), null);
+    assert.equal(isOptedInGlob(DEEPSEEK_IQ2XXS, ["*/*"]), false, "a machine-wide pattern must not opt in");
   });
 
   test("no model, an empty pattern list and rejected patterns never opt in", () => {
@@ -652,10 +645,7 @@ describe("opt-in glob matcher — isOptedInGlob / compileOptInPattern / invalidO
   test("a '*/*' opt-in entry does not opt in every model on the machine", {
     // Same root cause as the "*/*" refusal test above (src/cold.ts:174).
     // Expected: false — the safety comment at :173 says this must be refused.
-    // Actual: true, because it compiles to /^.*\/.*$/i and every qualified id has a slash.
-    skip:
-      "src bug: src/cold.ts:174 lets '*/*' opt in every model (isOptedInGlob -> true), " +
-      "defeating the documented opt-in safety gate",
+    // Actual: true, because it compiles to /^.*\/.*$/i and every qualified id has a slash.      "defeating the documented opt-in safety gate",
   }, () => {
     assert.equal(isOptedInGlob(DEEPSEEK_IQ2XXS, ["*/*"]), false);
     assert.equal(isOptedInGlob(QWEN, ["*/*"]), false);

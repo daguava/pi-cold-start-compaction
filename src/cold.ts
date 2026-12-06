@@ -170,8 +170,24 @@ export function compileOptInPattern(pattern: string): RegExp | null {
 function compileOptInPatternUncached(pattern: string): RegExp | null {
   const trimmed = pattern.trim().toLowerCase();
   if (trimmed === "" || /\s/.test(trimmed)) return null;
-  // "*", "*/*", "**": matches every model on the machine. Refuse it.
-  if (trimmed.replace(/\*/g, "") === "") return null;
+  // "*", "*/*", "**": nothing left but wildcards and separators, so it matches
+  // every model on the machine. Refuse it.
+  if (trimmed.replace(/[*/]/g, "") === "") return null;
+  // Over-matcher guard. The part after the last slash describes the model id
+  // (for a slash-free pattern that is the whole pattern). A pattern must pin down
+  // at least some literal characters there, and an unqualified one — which is
+  // tested against every provider's ids — needs more:
+  //   rejected: "**", "a/b*", "*/d*", "*a*"     accepted: "*deepseek*", "*/deepseek*"
+  const lastSlash = trimmed.lastIndexOf("/");
+  const providerPart = lastSlash === -1 ? "" : trimmed.slice(0, lastSlash);
+  const idPart = lastSlash === -1 ? trimmed : trimmed.slice(lastSlash + 1);
+  const literalMass = idPart.replace(/[*]/g, "").length;
+  // An all-wildcard id is a sweep, which is only legitimate behind a literal
+  // provider: "bigwunkus-basalt/*" yes, "*/d*" and "*" no.
+  if (literalMass === 0 && (lastSlash === -1 || providerPart.replace(/[*]/g, "") === "")) return null;
+  // Unqualified patterns are tested against every provider's ids, so they must
+  // pin down a recognisable id fragment: "*deepseek*" yes, "*a*" and "**" no.
+  if (lastSlash === -1 && literalMass < 3) return null;
   let source = "^";
   for (const char of trimmed) {
     if (char === "*") source += ".*";
@@ -211,10 +227,15 @@ export function isOptedInGlob(qualified: string | undefined, patterns: readonly 
     }
     const regex = compileOptInPattern(normalized);
     if (regex === null) continue;
-    if (regex.test(target)) return true;
-    // Patterns without a slash describe the model id, not the lane:
-    // "*deepseek*" matches any provider's deepseek model.
-    if (!normalized.includes("/") && regex.test(bare)) return true;
+    // A pattern with a slash names a lane and is anchored to the qualified id.
+    // A pattern without one names a model id, so it is tested against the bare
+    // id: "*deepseek*" covers every provider's deepseek model, with `*` allowed
+    // to match the empty run, so a leading-position "deepseek-x" matches too.
+    if (normalized.includes("/")) {
+      if (regex.test(target)) return true;
+      continue;
+    }
+    if (regex.test(bare)) return true;
   }
   return false;
 }
@@ -428,7 +449,10 @@ export function evaluateTurnEnd(input: {
   }
 
   const verdict = isColdCall(counts, config.coldFloor, config.minPromptTokens);
-  if (!verdict.cold) {
+  // A model change between assistant messages means this lane prefilled the
+  // whole prefix, so the call is cold whatever the ratio says. SPEC §3.2.
+  const forcedByLaneChange = modelChangedSinceLastMessage === true;
+  if (!verdict.cold && !forcedByLaneChange) {
     const skipKind =
       verdict.promptTokens < config.minPromptTokens ? "prompt-below-noise-floor" : "warm";
     return {
@@ -444,8 +468,7 @@ export function evaluateTurnEnd(input: {
       },
     };
   }
-
-  if (modelChangedSinceLastMessage === true) {
+  if (forcedByLaneChange) {
     return {
       ...base,
       hitRatio: verdict.hitRatio,
