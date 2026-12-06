@@ -71,9 +71,6 @@ import {
 
 const STATUS_KEY = "cold-start";
 
-/** Session-scoped escape hatch set by /cold-start-now, consumed by the hook. */
-const FORCE_KEY = "__piColdStartCompactionForce";
-
 interface State {
   config: ColdStartConfig;
   warnings: string[];
@@ -84,6 +81,8 @@ interface State {
   lastModelKey: string | undefined;
   lastAssistant: { usage: UsageCounts; modelKey: string | undefined } | undefined;
   latestCtx: ExtensionContext | null;
+  /** Set by /cold-start-now, consumed by the next session_before_compact. */
+  forceNext: boolean;
 }
 
 interface AutocompleteItemLike {
@@ -104,6 +103,7 @@ export default function (pi: ExtensionAPI): void {
     lastModelKey: undefined,
     lastAssistant: undefined,
     latestCtx: null,
+    forceNext: false,
   };
 
   const skipAnnouncer = new SkipAnnouncer();
@@ -246,8 +246,11 @@ export default function (pi: ExtensionAPI): void {
   pi.on("session_before_compact", async (event, ctx) => {
     state.latestCtx = ctx;
     const preparation = event.preparation;
-    const forced = (ctx as unknown as Record<string, unknown>)[FORCE_KEY] === true;
-    (ctx as unknown as Record<string, unknown>)[FORCE_KEY] = false;
+    // One-shot force from /cold-start-now. Kept in this extension's own state: the
+    // command and the hook share one closure, so nothing has to be stashed on pi's
+    // context objects.
+    const forced = state.forceNext;
+    state.forceNext = false;
 
     const config = cfg();
     // Our own trigger already has a compaction in flight: do not stack a second
@@ -552,7 +555,7 @@ export default function (pi: ExtensionAPI): void {
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       state.latestCtx = ctx;
       const focus = args.trim();
-      (ctx as unknown as Record<string, unknown>)[FORCE_KEY] = true;
+      state.forceNext = true;
       state.decisions.push({
         at: Date.now(),
         tier: "A",

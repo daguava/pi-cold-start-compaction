@@ -11,6 +11,26 @@ It is a Pi-native extension. It needs no gateway, no engine endpoints, and no
 provider-specific API — everything it reads comes from Pi's own event and usage
 surface, so it works on any OpenAI-compatible lane.
 
+### What it touches — nothing outside the extension contract
+
+- Imports only public package roots (`@earendil-works/pi-coding-agent`,
+  `pi-ai`, `pi-agent-core`) and Node built-ins. No deep `dist/` imports, no
+  internal modules, no vendored patches.
+- Uses only documented extension surfaces: `pi.on(...)` for the six public
+  events, `pi.registerCommand(...)`, `ctx.ui.notify`/`setStatus`,
+  `ctx.getContextUsage`, `ctx.modelRegistry.find`/`getAvailable`/`complete`,
+  and `ctx.compact`.
+- No network calls, no engine endpoints, no `fetch`.
+- Writes exactly one file — its own config at
+  `~/.pi/agent/cold-start-compaction.json` — atomically (temp file + rename),
+  and reads only that file. Env overrides live in the `PI_COLD_START_*`
+  namespace.
+- Never mutates a host object: all mutable state (in-flight flag, cooldown,
+  force-next, decision log, announced skips) lives in the extension's own
+  closure, not attached to `ctx` or `pi`.
+- The natural-language command runs one local inference and nothing else; it
+  cannot reach a conversation, a tool, or the active model's history.
+
 ## When it fires
 
 Two triggers, separated by certainty. Both also require: extension enabled, the
