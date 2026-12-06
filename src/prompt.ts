@@ -119,3 +119,88 @@ function regexFor(heading: string): RegExp {
   const escaped = heading.replace(/[.*+?^${}[\]()|\\]/g, "\\$&");
   return new RegExp(`^\\s{0,3}#{1,6}\\s{1,2}${escaped}\\s*$`, "im");
 }
+
+// --------------------- natural-language config instruction (§7) --------------
+
+export interface ConfigChange {
+  key: string;
+  value: string;
+}
+
+export interface ConfigInstruction {
+  changes: ConfigChange[];
+  note?: string;
+}
+
+/**
+ * System prompt for the one-shot config interpreter. It must answer with JSON and
+ * nothing else: the reply is applied to the live config, so prose would be a bug,
+ * and the settings list is the only oracle it is allowed to use.
+ */
+export function buildConfigInstructionSystemPrompt(settings: readonly string[]): string {
+  return [
+    "You translate ONE configuration request for the pi-cold-start-compaction extension into changes.",
+    "Answer with JSON only, no prose and no code fences:",
+    '{"changes":[{"key":"<setting>","value":"<string>"}],"note":"<one short sentence>"}',
+    "",
+    "Allowed settings (key — meaning — current value):",
+    ...settings.map((line) => `- ${line}`),
+    "",
+    "Rules:",
+    "- Emit one entry per setting you are confident about; do not invent keys.",
+    '- Values are strings, exactly as a person would type them after the slash command: "10%", "50000", "*deepseek*", "bigwunkus-basalt/qwen4-35b-a3b-basalt-nvfp4".',
+    "- For opt-in, a family request such as 'all deepseek models' becomes a single glob like *deepseek*.",
+    '- If the request is unclear or unsafe, return {"changes":[],"note":"..."} explaining why.',
+    "- Never emit more than 12 entries.",
+  ].join("\n");
+}
+
+export function buildConfigInstructionUserPrompt(
+  instruction: string,
+  snapshot: readonly string[],
+): string {
+  return [
+    "<current-config>",
+    ...snapshot,
+    "</current-config>",
+    "",
+    "<request>",
+    instruction.trim(),
+    "</request>",
+  ].join("\n");
+}
+
+/**
+ * Tolerant reader for the interpreter's reply: models wrap JSON in fences or a
+ * sentence now and then. Returns undefined when no usable object is present.
+ */
+export function parseConfigInstruction(reply: string | undefined): ConfigInstruction | undefined {
+  if (reply === undefined) return undefined;
+  const start = reply.indexOf("{");
+  const end = reply.lastIndexOf("}");
+  if (start === -1 || end <= start) return undefined;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(reply.slice(start, end + 1));
+  } catch {
+    return undefined;
+  }
+  if (raw === null || typeof raw !== "object") return undefined;
+  const changesRaw = (raw as Record<string, unknown>).changes;
+  const changes: ConfigChange[] = [];
+  if (Array.isArray(changesRaw)) {
+    for (const item of changesRaw) {
+      if (item === null || typeof item !== "object") continue;
+      const key = (item as Record<string, unknown>).key;
+      const value = (item as Record<string, unknown>).value;
+      if (typeof key !== "string" || typeof value !== "string") continue;
+      if (key.trim() === "" || value.trim() === "") continue;
+      changes.push({ key: key.trim(), value: value.trim() });
+      if (changes.length === 12) break;
+    }
+  }
+  const noteRaw = (raw as Record<string, unknown>).note;
+  const note = typeof noteRaw === "string" && noteRaw.trim() !== "" ? noteRaw.trim() : undefined;
+  if (changes.length === 0 && note === undefined) return undefined;
+  return note === undefined ? { changes } : { changes, note };
+}

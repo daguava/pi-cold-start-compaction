@@ -134,6 +134,33 @@ Bad values never throw: they degrade to the default and print one warning.
 | `/cold-start-model` | List the models Pi can resolve, with context windows |
 | `/cold-start-model <provider/id>` | Set the summarizer (persisted; add `--temp` for this session only) |
 | `/cold-start-now [focus]` | Force one fast compaction, bypassing opt-in and gates. `focus` becomes extra summariser instructions |
+| `/cold-start help` | Every setting, its current value and its command |
+| `/cold-start set <key> <value>` | Any setting by key or alias, e.g. `set minContext 10%` |
+| `/cold-start <plain English>` | One throwaway inference on the summariser lane translates the sentence into settings, e.g. `floor 10% and opt in all deepseek models`. `--temp` keeps it to this session |
+
+### One command per setting
+
+Every setting also has its own command, generated from the same registry the file
+and the English path use, so all three can never disagree about a value: `set`
+
+| Command | Setting | Example value |
+| --- | --- | --- |
+| `/cold-start-opt-in` | `models.optIn` | `*deepseek*` |
+| `/cold-start-min-context` | `trigger.minContext` | `10%` or `50000` |
+| `/cold-start-floor` | `trigger.coldFloor` | `20%` or `5000` |
+| `/cold-start-min-prompt` | `trigger.minPromptTokens` | `8000` |
+| `/cold-start-cooldown` | `trigger.cooldownMs` | `90s` or `2m` |
+| `/cold-start-on-restore` | `trigger.onRestore` | `on` / `off` |
+| `/cold-start-notify` | `notify` | `on` / `off` |
+| `/cold-start-fallbacks` | `summarizer.fallbacks` | `provider/id, provider/id` |
+| `/cold-start-thinking` | `summarizer.thinkingLevel` | `session`, `off`, `high` |
+| `/cold-start-max-tokens` | `summarizer.maxTokens` | `none` (pi's own default) or `16000` |
+| `/cold-start-timeout` | `summarizer.timeoutMs` | `180s` |
+
+An empty argument prints the current value and usage instead of changing
+anything; add `--temp` to any of them for a session-only edit. Values accept
+human units (`50k`, `2m`, `1.5m`, `50,000`), are clamped to their documented
+ranges, and a rejected value never leaves a partial change behind.
 
 Notices are deliberately quiet: routine per-turn skips (Tier B) never notify, and a
 Tier A skip notifies once per reason and then stays silent for ten minutes. Pi's

@@ -301,9 +301,49 @@ Rules:
 | `/cold-start-model` | List resolvable models, marking the current summarizer |
 | `/cold-start-model <id>` | Set summarizer and **persist** (your default), `--temp` for session-only |
 | `/cold-start-now [focus]` | Manual fast compaction, bypassing opt-in and gates; `focus` becomes custom instructions |
+| `/cold-start help` | Every setting with its current value and its command |
+| `/cold-start set <key> <value>` | Any setting by key or alias; `--temp` for this session |
+| `/cold-start <plain English>` | One throwaway inference translates the sentence into settings |
+| `/cold-start-<setting>` | One command per setting, generated from the registry (below) |
 
 Completion handler offers provider-qualified ids. `/cold-start-model` validates with
 `modelRegistry.find` before writing, and reports window/context fit warnings.
+
+### 7.1 Settings registry
+
+`SETTINGS` in `src/config.ts` is the single source of truth for every editable
+value: canonical key, command suffix, free-form aliases, a one-line help string,
+a `format()` renderer and a `parse()` validator. Three surfaces are generated from
+it, so a value can never mean one thing in the file and another in a command:
+
+- the per-setting slash commands (`/cold-start-<command>`);
+- `/cold-start set <key|alias> <value>`;
+- the natural-language interpreter, which returns a JSON change list that
+  `applySettings()` validates through the same parsers.
+
+`applySetting()` is copy-on-write: it clones the config, applies one change, and
+returns the clone. A rejected value returns the **identical input object**, so no
+partial edit can exist. `applySettings()` keeps going after a rejection and
+reports one error per rejected entry — an instruction often mixes one good change
+with one guess. When a list entry is dropped (an all-wildcard glob, or a pattern
+that over-matches), the applied change carries the warning: a silently narrowed
+opt-in list would read as "it just never fires".
+
+The interpreter runs on the summarizer lane with `reasoning: "off"` and
+`cacheRetention: "none"`: it is a one-shot translation, not a conversation, and
+it never touches the conversation model. Its reply is read tolerantly (prose and
+code fences are tolerated) and a reply with no usable change list changes nothing.
+Applying a change also re-arms the notice announcer, so a new gate value announces
+its first skip again instead of staying quiet under the old window.
+
+Value grammar: thresholds accept `10%`, `50000`, `50k`, or an explicit
+`tokens=50000`; durations accept `90s`, `2m`, `1.5m`, `500ms`, or a bare number
+of milliseconds; booleans accept on/off/true/false/yes/no; `summarizer.maxTokens`
+and `summarizer.thinkingLevel` accept `none`/`session` to mean "no cap" and "mirror
+the session". Every value is clamped to its documented range.
+
+`/cold-start <plain English>` costs one local inference on the summarizer lane. It
+is the only command that generates: everything else is deterministic.
 
 ## 8. Module layout
 

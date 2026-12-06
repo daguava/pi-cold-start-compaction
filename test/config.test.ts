@@ -846,3 +846,733 @@ describe("qualifyModel and formatThreshold formatting", () => {
     assert.equal(formatThreshold({ tokens: 512 }), "512 tokens");
   });
 });
+
+// ============================================================================
+// §7 settings registry — the slash-command and natural-language edit surface.
+//
+// Every config value is addressable by canonical key, `cold-start-<command>`
+// suffix and free-form alias; one grammar validates the typed value; a rejected
+// edit returns the identical input object so no partial change can exist.
+//
+// Three source bugs were surfaced by this suite and fixed in src/config.ts:
+//
+//   1. `format()` rendered token thresholds with a trailing " tokens" suffix and
+//      `parseCount` could not read it back. parseCount now strips the suffix it
+//      emits, so every rendered value parses back.
+//   2. `optIn` rendered an empty list as "(none)" while only "none" cleared it;
+//      both sentinels are accepted now, and "" (a forgotten argument) is not.
+//   3. `parseOptInText` discarded `parseOptInList`'s warnings whenever one entry
+//      survived, so "a/x, *" silently dropped "*". Dropped patterns are now
+//      surfaced on the applied change.
+// ============================================================================
+
+import {
+  COLD_FLOOR_PERCENT_MIN,
+  SETTINGS,
+  applySetting,
+  applySettings,
+  configSnapshot,
+  findSetting,
+  settingHelp,
+  settingNames,
+} from "../src/config.js";
+
+const SETTING_KEYS = SETTINGS.map((s) => s.key);
+
+/** Deep copy of any config, so parsing a rendering cannot leak into the source. */
+function copyConfig(config: ColdStartConfig): ColdStartConfig {
+  return {
+    ...config,
+    optIn: [...config.optIn],
+    minContext: { ...config.minContext },
+    coldFloor: { ...config.coldFloor },
+    summarizer: { ...config.summarizer, fallbacks: [...config.summarizer.fallbacks] },
+  };
+}
+
+/** Apply a value that must be accepted; returns the next config. */
+function accept(config: ColdStartConfig, name: string, raw: string): ColdStartConfig {
+  const result = applySetting(config, name, raw);
+  if (!result.ok) assert.fail(`"${name}" = ${JSON.stringify(raw)} was rejected: ${result.error}`);
+  return result.config;
+}
+
+/** Apply a value that must be rejected; asserts purity and returns the error. */
+function reject(config: ColdStartConfig, name: string, raw: string): string {
+  const result = applySetting(config, name, raw);
+  if (result.ok) assert.fail(`"${name}" = ${JSON.stringify(raw)} was accepted but must be rejected`);
+  assert.equal(result.config, config, `rejecting ${name}=${raw} must return the untouched input`);
+  return result.error;
+}
+
+/** Read a boolean setting without indexing the config by a string. */
+function boolValue(config: ColdStartConfig, key: "enabled" | "notify" | "onRestore"): boolean {
+  return key === "enabled" ? config.enabled : key === "notify" ? config.notify : config.onRestore;
+}
+
+/** A config that differs from the defaults on every setting, formatting cleanly. */
+function customConfig(): ColdStartConfig {
+  return baseConfig({
+    enabled: false,
+    optIn: ["a/x", "b/y"],
+    minContext: { percent: 35 },
+    coldFloor: { percent: 33 },
+    minPromptTokens: 12_000,
+    cooldownMs: 90_000,
+    onRestore: true,
+    notify: false,
+    summarizer: {
+      model: "backup/model",
+      fallbacks: ["backup/model-two"],
+      thinkingLevel: "high",
+      maxTokens: 4_096,
+      timeoutMs: 240_000,
+    },
+  });
+}
+
+// ------------------------------------------- registry shape and lookup ------
+
+describe("settings registry: shape and addressability (SPEC §7)", () => {
+  test("SETTINGS lists exactly the thirteen documented settings in order", () => {
+    assert.equal(SETTINGS.length, 13);
+    assert.deepEqual(SETTING_KEYS, [
+      "optIn",
+      "minContext",
+      "coldFloor",
+      "minPromptTokens",
+      "cooldownMs",
+      "onRestore",
+      "notify",
+      "enabled",
+      "summarizer.model",
+      "summarizer.fallbacks",
+      "summarizer.thinkingLevel",
+      "summarizer.maxTokens",
+      "summarizer.timeoutMs",
+    ]);
+  });
+
+  test("every spec carries a key, command, help text, aliases, format and parse", () => {
+    for (const spec of SETTINGS) {
+      assert.ok(spec.key.length > 0, "key is non-empty");
+      assert.ok(spec.command.length > 0, `${spec.key}: command is non-empty`);
+      assert.ok(spec.help.length > 0, `${spec.key}: help is non-empty`);
+      assert.ok(Array.isArray(spec.aliases), `${spec.key}: aliases is an array`);
+      assert.ok(spec.aliases.length > 0, `${spec.key}: has at least one alias`);
+      assert.equal(typeof spec.format, "function", `${spec.key}: format`);
+      assert.equal(typeof spec.parse, "function", `${spec.key}: parse`);
+    }
+  });
+
+  test("keys and command suffixes are unique across the registry", () => {
+    assert.equal(new Set(SETTING_KEYS).size, SETTINGS.length, "keys are unique");
+    const commands = SETTINGS.map((s) => s.command);
+    assert.equal(new Set(commands).size, SETTINGS.length, "commands are unique");
+  });
+
+  test("every advertised name resolves back to its own spec", () => {
+    for (const spec of SETTINGS) {
+      const names = [spec.key, spec.command, `cold-start-${spec.command}`, ...spec.aliases];
+      for (const name of names) {
+        assert.equal(findSetting(name), spec, `${spec.key}: ${JSON.stringify(name)}`);
+      }
+    }
+  });
+
+  test("name lookup tolerates case, padding, spaces and leading dashes", () => {
+    const CASES: ReadonlyArray<[string, string]> = [
+      ["MODEL", "summarizer.model"],
+      ["  Model  ", "summarizer.model"],
+      ["--model", "summarizer.model"],
+      ["-model", "summarizer.model"],
+      ["--cold-start-model", "summarizer.model"],
+      ["COLD-START-MODEL", "summarizer.model"],
+      ["Cold-Start-Model", "summarizer.model"],
+      ["summarizer.model", "summarizer.model"],
+      ["Summarizer.Model", "summarizer.model"],
+      ["summarizer model", "summarizer.model"],
+      ["cold-start-min-context", "minContext"],
+      ["COLD-START-MIN-CONTEXT", "minContext"],
+      ["  cold-start-floor  ", "coldFloor"],
+      ["Minimum Context", "minContext"],
+      ["Opt In", "optIn"],
+    ];
+    for (const [name, key] of CASES) assert.equal(findSetting(name)?.key, key, name);
+  });
+
+  test("unknown, empty and prefix-only names resolve to undefined", () => {
+    const NAMES = ["", "   ", "--", "-", "cold-start-", "nope", "cold-start-nope", "summarizer.max", "fallbackz"];
+    for (const name of NAMES) assert.equal(findSetting(name), undefined, JSON.stringify(name));
+  });
+
+  test("alias collisions resolve to exactly one spec each", () => {
+    const CASES: ReadonlyArray<[string, string]> = [
+      ["floor", "coldFloor"],
+      ["thinking", "summarizer.thinkingLevel"],
+      ["model", "summarizer.model"],
+      ["models", "optIn"],
+      ["model list", "optIn"],
+      ["min", "minContext"],
+      ["cap", "summarizer.maxTokens"],
+      ["backup model", "summarizer.fallbacks"],
+      ["notify", "notify"],
+      ["enabled", "enabled"],
+      ["resume", "onRestore"],
+      ["timeout", "summarizer.timeoutMs"],
+    ];
+    for (const [name, key] of CASES) assert.equal(findSetting(name)?.key, key, name);
+  });
+
+  test("settingNames advertises one cold-start-<command> per spec plus the set form", () => {
+    const names = settingNames();
+    assert.equal(names.length, SETTINGS.length + 1);
+    for (const spec of SETTINGS) {
+      assert.ok(names.includes(`cold-start-${spec.command}`), `missing cold-start-${spec.command}`);
+    }
+    assert.ok(names.at(-1)?.startsWith("cold-start set "), "the set usage form is advertised");
+    assert.equal(new Set(names).size, names.length, "names are unique");
+  });
+
+  test("settingHelp emits one aligned line per setting with its value and help", () => {
+    const lines = settingHelp(DEFAULTS);
+    assert.equal(lines.length, SETTINGS.length);
+    for (const [index, spec] of SETTINGS.entries()) {
+      const line = lines[index] ?? "";
+      assert.ok(line.startsWith(`cold-start-${spec.command}`), `line starts with the command: ${line}`);
+      assert.ok(line.includes(spec.format(DEFAULTS)), `${spec.key}: value missing from ${JSON.stringify(line)}`);
+      assert.ok(line.includes(spec.help), `${spec.key}: help missing from ${JSON.stringify(line)}`);
+      assert.match(line, /^cold-start-\S+ {2}/, `${spec.key}: two spaces before the value`);
+    }
+  });
+});
+
+// ----------------------------------------------- format/parse round-trip -----
+
+describe("settings round-trip: format() renders a value parse() accepts (SPEC §7)", () => {
+  for (const spec of SETTINGS) {
+    test(`${spec.key}: its rendered default parses back unchanged`, () => {
+      const shown = spec.format(DEFAULTS);
+      const next = copyConfig(DEFAULTS);
+      const parsed = spec.parse(next, shown);
+      assert.equal(
+        parsed.ok,
+        true,
+        `${spec.key} rejected its own rendering ${JSON.stringify(shown)}: ${parsed.ok ? "" : parsed.error}`,
+      );
+      assert.equal(spec.format(next), shown, `${spec.key} changed ${JSON.stringify(shown)} on re-parse`);
+    });
+
+    test(`${spec.key}: its rendered non-default value parses back unchanged`, () => {
+      const source = customConfig();
+      const shown = spec.format(source);
+      const next = copyConfig(source);
+      const parsed = spec.parse(next, shown);
+      assert.equal(
+        parsed.ok,
+        true,
+        `${spec.key} rejected its own rendering ${JSON.stringify(shown)}: ${parsed.ok ? "" : parsed.error}`,
+      );
+      assert.equal(spec.format(next), shown, `${spec.key} changed ${JSON.stringify(shown)} on re-parse`);
+    });
+  }
+
+  test("an empty opt-in list renders \"(none)\" and parses back", () => {
+    const empty = copyConfig(DEFAULTS);
+    empty.optIn = [];
+    const spec = findSetting("optIn")!;
+    const shown = spec.format(empty);
+    assert.equal(shown, "(none)");
+    const next = copyConfig(empty);
+    const parsed = spec.parse(next, shown);
+    assert.equal(parsed.ok, true, `optIn rejected its own rendering "(none)": ${parsed.ok ? "" : parsed.error}`);
+    assert.deepEqual(next.optIn, [], "the empty list survives the round trip");
+  });
+
+  test("an empty fallback list renders \"(none)\" and parses back", () => {
+    const empty = copyConfig(DEFAULTS);
+    empty.summarizer.fallbacks = [];
+    const spec = findSetting("summarizer.fallbacks")!;
+    const shown = spec.format(empty);
+    assert.equal(shown, "(none)");
+    const next = copyConfig(empty);
+    const parsed = spec.parse(next, shown);
+    assert.equal(parsed.ok, true, `fallbacks rejected its own rendering "(none)": ${parsed.ok ? "" : parsed.error}`);
+    assert.deepEqual(next.summarizer.fallbacks, []);
+  });
+});
+
+// ---------------------------------------------------------- value grammar ----
+
+describe("settings grammar: thresholds (SPEC §7)", () => {
+  test("thresholds accept percent, token, suffixed and explicit forms", () => {
+    const CASES: ReadonlyArray<[string, { percent: number } | { tokens: number }]> = [
+      ["10%", { percent: 10 }],
+      ["  10%  ", { percent: 10 }],
+      ["percent=10", { percent: 10 }],
+      ["percent:10", { percent: 10 }],
+      ["50", { percent: 50 }],
+      ["50000", { tokens: 50_000 }],
+      ["50k", { tokens: 50_000 }],
+      ["50K", { tokens: 50_000 }],
+      ["50,000", { tokens: 50_000 }],
+      ["1.5k", { tokens: 1_500 }],
+      ["tokens=50000", { tokens: 50_000 }],
+      ["tokens:50000", { tokens: 50_000 }],
+      ["512", { tokens: 512 }],
+    ];
+    for (const [raw, expected] of CASES) {
+      assert.deepEqual(accept(baseConfig(), "minContext", raw).minContext, expected, raw);
+    }
+  });
+
+  test("a bare number below 512 reads as a percent, then clamps", () => {
+    assert.deepEqual(accept(baseConfig(), "minContext", "511").minContext, { percent: MIN_CONTEXT_PERCENT_MAX });
+    assert.deepEqual(accept(baseConfig(), "minContext", "49").minContext, { percent: 49 });
+    assert.deepEqual(accept(baseConfig(), "coldFloor", "511").coldFloor, { percent: COLD_FLOOR_PERCENT_MAX });
+  });
+
+  test("threshold out-of-range values clamp to their documented bounds", () => {
+    assert.deepEqual(accept(baseConfig(), "minContext", "200%").minContext, { percent: MIN_CONTEXT_PERCENT_MAX });
+    assert.deepEqual(accept(baseConfig(), "minContext", "0").minContext, { percent: MIN_CONTEXT_PERCENT_MIN });
+    assert.deepEqual(accept(baseConfig(), "coldFloor", "200%").coldFloor, { percent: COLD_FLOOR_PERCENT_MAX });
+    assert.deepEqual(accept(baseConfig(), "coldFloor", "0").coldFloor, { percent: COLD_FLOOR_PERCENT_MIN });
+    assert.deepEqual(accept(baseConfig(), "minContext", "tokens=1").minContext, { tokens: THRESHOLD_TOKENS_MIN });
+    assert.deepEqual(accept(baseConfig(), "minContext", "tokens=999999999").minContext, {
+      tokens: THRESHOLD_TOKENS_MAX,
+    });
+  });
+
+  test("thresholds reject non-numbers and the rendered token suffix (known bug)", () => {
+    // "8000 tokens" is what minPromptTokens/minContext render; parseThresholdText
+    // has no suffix grammar, so these rejections are the bug documented above.
+    for (const raw of ["abc", "", "50x", "80 pc"]) {
+      assert.match(reject(baseConfig(), "minContext", raw), /expected a percent or a token count/);
+    }
+  });
+});
+
+describe("settings grammar: durations (SPEC §7)", () => {
+  test("durations accept ms/s/m/h suffixes and a plain millisecond count", () => {
+    const CASES: ReadonlyArray<[string, number]> = [
+      ["0", 0],
+      ["500ms", 500],
+      ["90s", 90_000],
+      ["2m", 120_000],
+      ["1.5m", 90_000],
+      ["2.5h", 9_000_000],
+      ["180", 180],
+      [" 2m ", 120_000],
+    ];
+    for (const [raw, ms] of CASES) {
+      assert.equal(accept(baseConfig(), "cooldownMs", raw).cooldownMs, ms, raw);
+    }
+  });
+
+  test("durations reject unparseable, negative and scientific values", () => {
+    for (const raw of ["soon", "-5", "1e3", "90x", ""]) {
+      assert.match(reject(baseConfig(), "cooldownMs", raw), /expected a duration/);
+      assert.match(reject(baseConfig(), "summarizer.timeoutMs", raw), /expected a duration/);
+    }
+  });
+
+  test("cooldownMs clamps to [0, 24h]; timeoutMs clamps to [5s, 1h]", () => {
+    assert.equal(accept(baseConfig(), "cooldownMs", "86401s").cooldownMs, 86_400_000);
+    assert.equal(accept(baseConfig(), "cooldownMs", "0").cooldownMs, 0);
+    assert.equal(accept(baseConfig(), "summarizer.timeoutMs", "1s").summarizer.timeoutMs, 5_000);
+    assert.equal(accept(baseConfig(), "summarizer.timeoutMs", "0").summarizer.timeoutMs, 5_000);
+    assert.equal(accept(baseConfig(), "summarizer.timeoutMs", "3601s").summarizer.timeoutMs, 3_600_000);
+    assert.equal(accept(baseConfig(), "summarizer.timeoutMs", "3m").summarizer.timeoutMs, 180_000);
+  });
+});
+
+describe("settings grammar: booleans (SPEC §7)", () => {
+  test("every boolean setting accepts the documented spellings, case-insensitively", () => {
+    const TRUE_WORDS = ["on", "ON", " true ", "yes", "enable", "enabled", "1"];
+    const FALSE_WORDS = ["off", " Off ", "false", "no", "disable", "disabled", "0"];
+    const KEYS = ["enabled", "notify", "onRestore"] as const;
+    for (const key of KEYS) {
+      for (const raw of TRUE_WORDS) {
+        assert.equal(boolValue(accept(baseConfig(), key, raw), key), true, `${key}=${raw}`);
+      }
+      for (const raw of FALSE_WORDS) {
+        assert.equal(boolValue(accept(baseConfig(), key, raw), key), false, `${key}=${raw}`);
+      }
+    }
+  });
+
+  test("every boolean setting rejects non-boolean words", () => {
+    const KEYS = ["enabled", "notify", "onRestore"] as const;
+    for (const key of KEYS) {
+      for (const raw of ["maybe", "", "2", "onnn"]) {
+        assert.match(reject(baseConfig(), key, raw), /expected on\/off/, `${key}=${raw}`);
+      }
+    }
+  });
+});
+
+describe("settings grammar: summarizer capacity (SPEC §7)", () => {
+  test("thinkingLevel accepts every level and the session-mirroring words", () => {
+    for (const raw of ["off", "minimal", "low", "medium", "high", "xhigh", "max", "HIGH"]) {
+      assert.equal(accept(baseConfig(), "thinking", raw).summarizer.thinkingLevel, raw.toLowerCase(), raw);
+    }
+    for (const raw of ["session", "default", "none", "null", "unset", "auto"]) {
+      assert.equal(accept(baseConfig(), "summarizer.thinkingLevel", raw).summarizer.thinkingLevel, null, raw);
+    }
+  });
+
+  test("thinkingLevel rejects unknown effort words", () => {
+    for (const raw of ["turbo", "ultra", "on", ""]) {
+      assert.match(reject(baseConfig(), "summarizer.thinkingLevel", raw), /expected one of/);
+    }
+  });
+
+  test("maxTokens accepts no-cap words and clamps numeric caps", () => {
+    for (const raw of ["none", "model", "model default", "session", "default", "unset", "auto", "null"]) {
+      assert.equal(accept(baseConfig(), "summarizer.maxTokens", raw).summarizer.maxTokens, null, raw);
+    }
+    const CASES: ReadonlyArray<[string, number]> = [
+      ["4096", 4_096],
+      ["4,096", 4_096],
+      ["512", MAX_TOKENS_MIN],
+      ["511", MAX_TOKENS_MIN],
+      ["64k", MAX_TOKENS_MAX],
+      ["64001", MAX_TOKENS_MAX],
+    ];
+    for (const [raw, n] of CASES) {
+      assert.equal(accept(baseConfig(), "summarizer.maxTokens", raw).summarizer.maxTokens, n, raw);
+    }
+  });
+
+  test("maxTokens rejects non-counts", () => {
+    for (const raw of ["abc", "", "tokens", "1e3"]) {
+      assert.match(reject(baseConfig(), "summarizer.maxTokens", raw), /expected a token count or "none"/);
+    }
+  });
+
+  test("minPromptTokens clamps to [512, 200 000]", () => {
+    assert.equal(accept(baseConfig(), "minPromptTokens", "1").minPromptTokens, MIN_PROMPT_TOKENS_MIN);
+    assert.equal(accept(baseConfig(), "minPromptTokens", "999999").minPromptTokens, MIN_PROMPT_TOKENS_MAX);
+    assert.equal(accept(baseConfig(), "minPromptTokens", "8k").minPromptTokens, 8_000);
+  });
+});
+
+describe("settings grammar: opt-in globs and model ids (SPEC §7)", () => {
+  test("optIn accepts literal ids, safe wildcard patterns and lists", () => {
+    const CASES: ReadonlyArray<[string, string[]]> = [
+      ["*deepseek*", ["*deepseek*"]],
+      ["*/d*", ["*/d*"]],
+      ["provider/*", ["provider/*"]],
+      ["bigwunkus-basalt/*", ["bigwunkus-basalt/*"]],
+      ["x/*", ["x/*"]],
+      ["*/x", ["*/x"]],
+      ["a/x", ["a/x"]],
+      ["abc", ["abc"]],
+      ["a/x, b/y", ["a/x", "b/y"]],
+      ["A/X B/Y", ["a/x", "b/y"]],
+      ["a/x,,b/y", ["a/x", "b/y"]],
+      ["a/x, a/x", ["a/x"]],
+    ];
+    for (const [raw, expected] of CASES) {
+      assert.deepEqual(accept(baseConfig(), "optIn", raw).optIn, expected, raw);
+    }
+  });
+
+  test("optIn \"none\" clears the list and warns that the extension is inert", () => {
+    const result = applySetting(baseConfig(), "optIn", "none");
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.deepEqual(result.config.optIn, []);
+    assert.equal(result.change.before, "*deepseek*");
+    assert.equal(result.change.after, "(none)");
+    assert.deepEqual(result.warnings, ["opt-in list is empty: no model can trigger a compaction"]);
+  });
+
+  test("optIn rejects machine-wide, wildcard-only and over-broad patterns", () => {
+    for (const raw of ["*", "*/*", "**", "***", "*/*/*", "*/", "/*", "*a*", "a", "ab"]) {
+      const error = reject(baseConfig(), "optIn", raw);
+      assert.match(error, /wildcards|over-match|literal characters/, raw);
+    }
+  });
+
+  test("optIn rejects values with no usable pattern at all", () => {
+    assert.match(reject(baseConfig(), "optIn", ""), /no usable opt-in pattern/);
+    assert.match(reject(baseConfig(), "optIn", "   "), /no usable opt-in pattern/);
+  });
+
+  test("whitespace separates opt-in entries; over-broad fragments reject the value", () => {
+    // §7 advertises comma OR space separated globs, so whitespace always splits a
+    // value into entries and the file/env whitespace guard is unreachable here.
+    assert.deepEqual(accept(baseConfig(), "optIn", "a/x b/y").optIn, ["a/x", "b/y"]);
+    assert.match(reject(baseConfig(), "optIn", "a b"), /pins down too few literal characters/);
+  });
+
+  test("a guarded pattern inside a mixed opt-in list is surfaced, not silently dropped", () => {
+    // KNOWN SOURCE BUG 3: parseOptInText discards the guard warnings when one
+    // entry survives, so the rejected "*" and "b" below vanish without a word.
+    const result = applySetting(baseConfig(), "optIn", "a/x, *, b");
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.deepEqual(result.config.optIn, ["a/x"]);
+    assert.ok(
+      result.warnings.some((w) => /over-match|wildcards/.test(w)),
+      `dropped patterns must warn, got ${JSON.stringify(result.warnings)}`,
+    );
+  });
+
+  test("summarizer.fallbacks accepts provider/id lists; \"none\" clears", () => {
+    const CASES: ReadonlyArray<[string, string[]]> = [
+      ["a/x", ["a/x"]],
+      ["A/X, b/y", ["a/x", "b/y"]],
+      ["a/x b/y", ["a/x", "b/y"]],
+      ["a/x,a/x", ["a/x"]],
+      ["none", []],
+      ["(none)", []],
+      ["", []],
+    ];
+    for (const [raw, expected] of CASES) {
+      assert.deepEqual(accept(baseConfig(), "summarizer.fallbacks", raw).summarizer.fallbacks, expected, raw);
+    }
+  });
+
+  test("summarizer.fallbacks rejects values without a provider slash", () => {
+    for (const raw of ["no-slash", "*", "none-ish"]) {
+      assert.match(reject(baseConfig(), "summarizer.fallbacks", raw), /expected "provider\/id" entries/);
+    }
+  });
+
+  test("summarizer.model requires provider/id and normalises to lower case", () => {
+    assert.equal(accept(baseConfig(), "summarizer.model", " A/Model ").summarizer.model, "a/model");
+    for (const raw of ["noslash", "", "none"]) {
+      assert.match(reject(baseConfig(), "summarizer.model", raw), /expected "provider\/model-id"/);
+    }
+  });
+});
+
+// ------------------------------------------------------- purity and batches --
+
+describe("applySetting is a pure, copy-on-write edit (SPEC §7)", () => {
+  test("a rejected value returns the identical config object, fully unchanged", () => {
+    const FAILURES: ReadonlyArray<[string, string]> = [
+      ["optIn", "*"],
+      ["minContext", "abc"],
+      ["minPromptTokens", "eight thousand tokens"],
+      ["cooldownMs", "soon"],
+      ["enabled", "maybe"],
+      ["summarizer.thinkingLevel", "turbo"],
+      ["summarizer.model", "noslash"],
+      ["summarizer.maxTokens", "abc"],
+      ["nope", "1"],
+      ["", "1"],
+    ];
+    for (const [name, raw] of FAILURES) {
+      const input = baseConfig();
+      const before = JSON.stringify(input);
+      const result = applySetting(input, name, raw);
+      assert.equal(result.ok, false, `${name}=${raw} must be rejected`);
+      assert.equal(result.config, input, `${name}=${raw} must return the input object itself`);
+      assert.equal(JSON.stringify(input), before, `${name}=${raw} must not mutate the input`);
+    }
+  });
+
+  test("a successful edit returns a new, fully cloned config", () => {
+    const CHANGES: ReadonlyArray<[string, string]> = [
+      ["optIn", "a/x, b/y"],
+      ["minContext", "35%"],
+      ["coldFloor", "50000"],
+      ["minPromptTokens", "12000"],
+      ["cooldownMs", "2m"],
+      ["onRestore", "on"],
+      ["notify", "off"],
+      ["enabled", "off"],
+      ["summarizer.model", "backup/model"],
+      ["summarizer.fallbacks", "backup/one, backup/two"],
+      ["summarizer.thinkingLevel", "high"],
+      ["summarizer.maxTokens", "4096"],
+      ["summarizer.timeoutMs", "4m"],
+    ];
+    for (const [name, raw] of CHANGES) {
+      const input = baseConfig();
+      const before = JSON.stringify(input);
+      const result = applySetting(input, name, raw);
+      assert.equal(result.ok, true, `${name}=${raw}`);
+      if (!result.ok) continue;
+      assert.notEqual(result.config, input, `${name} returns a new config object`);
+      assert.equal(JSON.stringify(input), before, `${name} must not mutate the input`);
+      assert.notEqual(result.config.optIn, input.optIn, `${name}: optIn array is aliased`);
+      assert.notEqual(result.config.minContext, input.minContext, `${name}: minContext is aliased`);
+      assert.notEqual(result.config.coldFloor, input.coldFloor, `${name}: coldFloor is aliased`);
+      assert.notEqual(result.config.summarizer, input.summarizer, `${name}: summarizer is aliased`);
+      assert.notEqual(result.config.summarizer.fallbacks, input.summarizer.fallbacks, `${name}: fallbacks array is aliased`);
+    }
+  });
+
+  test("mutating the returned arrays and objects never reaches the input", () => {
+    const input = baseConfig();
+    const next = accept(input, "optIn", "a/x, b/y");
+    next.optIn.push("mutated/x");
+    next.summarizer.fallbacks.push("mutated/y");
+    next.summarizer.model = "mutated/model";
+    assert.deepEqual(input.optIn, DEFAULTS.optIn);
+    assert.deepEqual(input.summarizer.fallbacks, DEFAULTS.summarizer.fallbacks);
+    assert.equal(input.summarizer.model, DEFAULTS.summarizer.model);
+  });
+
+  test("the change record carries the canonical key and rendered before/after", () => {
+    const result = applySetting(baseConfig(), "cold-start-floor", "30%");
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.deepEqual(result.change, { key: "coldFloor", before: "20%", after: "30%" });
+    assert.deepEqual(result.warnings, []);
+  });
+
+  test("use warnings surface inert or over-broad resulting states", () => {
+    const cases: ReadonlyArray<[string, string, RegExp]> = [
+      ["optIn", "none", /opt-in list is empty/],
+      ["summarizer.fallbacks", DEFAULTS.summarizer.model, /appears in its own fallback list/],
+      ["minContext", "500000", /minContext is very large/],
+    ];
+    for (const [name, raw, pattern] of cases) {
+      const result = applySetting(baseConfig(), name, raw);
+      assert.equal(result.ok, true, name);
+      if (!result.ok) continue;
+      assert.ok(
+        result.warnings.some((w) => pattern.test(w)),
+        `${name}=${raw}: expected ${pattern} in ${JSON.stringify(result.warnings)}`,
+      );
+    }
+  });
+});
+
+describe("applySettings batches: order, continuation, per-change errors (SPEC §7)", () => {
+  test("a mixed batch applies valid changes in order and keeps going after rejections", () => {
+    const input = baseConfig();
+    const before = JSON.stringify(input);
+    const result = applySettings(input, [
+      { key: "cold-start-floor", value: "30%" },
+      { key: "nope", value: "1" },
+      { key: "cooldown", value: "soon" },
+      { key: "thinking", value: "high" },
+      { key: "min-prompt", value: "12000" },
+    ]);
+    assert.equal(JSON.stringify(input), before, "the batch input stays untouched");
+    assert.notEqual(result.config, input);
+    assert.deepEqual(result.config.coldFloor, { percent: 30 });
+    assert.equal(result.config.summarizer.thinkingLevel, "high");
+    assert.equal(result.config.minPromptTokens, 12_000);
+    assert.equal(result.config.cooldownMs, DEFAULTS.cooldownMs, "the rejected change keeps the old cooldown");
+    assert.deepEqual(
+      result.applied.map((change) => change.key),
+      ["coldFloor", "summarizer.thinkingLevel", "minPromptTokens"],
+      "applied order follows the batch",
+    );
+    assert.equal(result.errors.length, 2, JSON.stringify(result.errors));
+    assert.match(result.errors[0] ?? "", /^nope: unknown setting/);
+    assert.match(result.errors[1] ?? "", /^cooldown: .*duration/);
+  });
+
+  test("a batch of only rejections returns the identical config and one error each", () => {
+    const input = baseConfig();
+    const result = applySettings(input, [
+      { key: "enabled", value: "maybe" },
+      { key: "", value: "on" },
+    ]);
+    assert.equal(result.config, input, "no accepted change means no clone is materialised");
+    assert.deepEqual(result.applied, []);
+    assert.equal(result.errors.length, 2, JSON.stringify(result.errors));
+    assert.match(result.errors[0] ?? "", /^enabled: expected on\/off/);
+    assert.match(result.errors[1] ?? "", /unknown setting/);
+  });
+
+  test("an empty batch is a no-op with empty applied and errors", () => {
+    const input = baseConfig();
+    const result = applySettings(input, []);
+    assert.equal(result.config, input);
+    assert.deepEqual(result.applied, []);
+    assert.deepEqual(result.errors, []);
+  });
+
+  test("a same-value change is recorded as a no-op with before === after", () => {
+    const result = applySettings(baseConfig(), [{ key: "floor", value: "20%" }]);
+    assert.deepEqual(result.applied, [{ key: "coldFloor", before: "20%", after: "20%" }]);
+    assert.deepEqual(result.errors, []);
+  });
+
+  test("each later change sees the state left by earlier accepted changes", () => {
+    const result = applySettings(baseConfig(), [
+      { key: "summarizer.model", value: "backup/model" },
+      { key: "summarizer.fallbacks", value: "backup/model" },
+    ]);
+    assert.deepEqual(result.applied.map((change) => change.before), [DEFAULTS.summarizer.model, "(none)"]);
+    assert.deepEqual(result.config.summarizer.fallbacks, ["backup/model"]);
+    assert.ok(
+      result.errors.some((error) => /appears in its own fallback list/.test(error)),
+      JSON.stringify(result.errors),
+    );
+  });
+
+  test("use warnings are surfaced through the batch errors channel", () => {
+    const result = applySettings(baseConfig(), [{ key: "optIn", value: "none" }]);
+    assert.deepEqual(result.applied.map((change) => change.after), ["(none)"]);
+    assert.ok(result.errors.some((error) => /opt-in list is empty/.test(error)), JSON.stringify(result.errors));
+  });
+});
+
+// --------------------------------------------------------- configSnapshot ----
+
+describe("configSnapshot renders one editable line per setting (SPEC §7)", () => {
+  test("defaults yield version plus one line for every setting, keys resolvable", () => {
+    const lines = configSnapshot(DEFAULTS);
+    assert.equal(lines.length, SETTINGS.length + 1);
+    assert.equal(lines[0], "version=1");
+    assert.deepEqual(
+      lines.slice(1).map((line) => line.slice(0, line.indexOf("="))),
+      ["enabled", ...SETTINGS.filter((spec) => spec.key !== "enabled").map((spec) => spec.key)],
+      "one line per setting, enabled hoisted beside version",
+    );
+    for (const spec of SETTINGS) {
+      assert.ok(lines.includes(`${spec.key}=${spec.format(DEFAULTS)}`), `${spec.key} line`);
+    }
+  });
+
+  test("null values render as \"session\" and \"model default\"; empty lists as \"(none)\"", () => {
+    const config = baseConfig({
+      optIn: [],
+      summarizer: { ...DEFAULTS.summarizer, fallbacks: [], thinkingLevel: null, maxTokens: null },
+    });
+    const lines = configSnapshot(config);
+    assert.ok(lines.includes("optIn=(none)"));
+    assert.ok(lines.includes("summarizer.fallbacks=(none)"));
+    assert.ok(lines.includes("summarizer.thinkingLevel=session"));
+    assert.ok(lines.includes("summarizer.maxTokens=model default"));
+  });
+
+  test("every snapshot key resolves back to its setting, so a line can be edited", () => {
+    for (const line of configSnapshot(DEFAULTS).slice(1)) {
+      const key = line.slice(0, line.indexOf("="));
+      assert.equal(findSetting(key)?.key, key, key);
+    }
+  });
+
+  test("booleans render on/off and durations render in their shortest unit", () => {
+    const config = baseConfig({
+      enabled: false,
+      notify: false,
+      onRestore: true,
+      cooldownMs: 90_000,
+      summarizer: { ...DEFAULTS.summarizer, timeoutMs: 500 },
+    });
+    const byKey = new Map(
+      configSnapshot(config).map((line) => {
+        const index = line.indexOf("=");
+        return [line.slice(0, index), line.slice(index + 1)] as const;
+      }),
+    );
+    assert.equal(byKey.get("version"), "1");
+    assert.equal(byKey.get("enabled"), "off");
+    assert.equal(byKey.get("notify"), "off");
+    assert.equal(byKey.get("onRestore"), "on");
+    assert.equal(byKey.get("cooldownMs"), "90s");
+    assert.equal(byKey.get("summarizer.timeoutMs"), "500ms");
+  });
+});

@@ -33,9 +33,15 @@ import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-a
 import {
   configPath,
   formatThreshold,
+  SETTINGS,
+  applySetting,
+  applySettings,
+  configSnapshot,
+  findSetting,
   loadConfig,
   persistConfig,
   qualifyModel,
+  settingHelp,
   type ColdStartConfig,
   type Threshold,
 } from "./config.js";
@@ -55,9 +61,12 @@ import {
   type UsageCounts,
 } from "./cold.js";
 import {
+  buildConfigInstructionSystemPrompt,
+  buildConfigInstructionUserPrompt,
   buildSummarySystemPrompt,
   buildSummaryUserPrompt,
   isUsableSummary,
+  parseConfigInstruction,
 } from "./prompt.js";
 
 const STATUS_KEY = "cold-start";
@@ -392,8 +401,8 @@ export default function (pi: ExtensionAPI): void {
   // ── commands ────────────────────────────────────────────────────────────────
 
   pi.registerCommand("cold-start", {
-    description: "Cold-start compaction: status | on | off | forget",
-    getArgumentCompletions: (prefix: string) => complete(["status", "on", "off", "forget"], prefix),
+    description: "Cold-start compaction: status | on | off | forget | help, or plain English to change settings",
+    getArgumentCompletions: (prefix: string) => complete(["status", "on", "off", "forget", "help"], prefix),
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       state.latestCtx = ctx;
       const verb = args.trim().toLowerCase();
@@ -415,8 +424,38 @@ export default function (pi: ExtensionAPI): void {
         say(ctx, "cold-start: decision log cleared");
         return;
       }
+      if (verb === "help") {
+        const config = cfg();
+        say(
+          ctx,
+          [
+            "cold-start: settings (each also has its own command; add --temp for this session only)",
+            ...settingHelp(config),
+            `/cold-start set <key> <value>`,
+            "cold-start: anything else is read as an instruction, e.g. /cold-start floor 10% and opt in all deepseek models",
+          ].join("\n"),
+        );
+        return;
+      }
+      if (verb === "set" || verb.startsWith("set ")) {
+        const temp = /(^|\s)--temp(\s|$)/.test(args);
+        const rest = args.replace(/(^|\s)--temp(\s|$)/g, " ").trim().replace(/^set\s*/i, "").trim();
+        const split = /^(\S+)\s+([\s\S]+)$/.exec(rest);
+        if (split === null) {
+          say(ctx, "cold-start: usage — /cold-start set <key> <value> [--temp] (see /cold-start help)", "warning");
+          return;
+        }
+        // "set the floor to 10%" is a sentence, not the verb: only claim the
+        // request when the next word really is a setting name.
+        if (findSetting(split[1] ?? "") !== undefined) {
+          editSetting(ctx, split[1] ?? "", split[2] ?? "", temp);
+          return;
+        }
+      }
       if (verb !== "" && verb !== "status") {
-        say(ctx, "cold-start: unknown subcommand (status | on | off | forget)", "warning");
+        // Plain English: one throwaway inference translates it into registry edits.
+        const temp = /(^|\s)--temp(\s|$)/.test(args);
+        await runInstruction(ctx, args.replace(/(^|\s)--temp(\s|$)/g, " ").trim(), temp);
         return;
       }
       say(ctx, statusReport(ctx, state, cfg()));
@@ -481,6 +520,33 @@ export default function (pi: ExtensionAPI): void {
     },
   });
 
+  // One command per setting, generated from the same registry the config file and
+  // the natural-language path use. /cold-start-model and /cold-start on|off keep
+  // their richer, purpose-built handlers.
+  for (const spec of SETTINGS) {
+    if (spec.key === "summarizer.model" || spec.key === "enabled") continue;
+    pi.registerCommand(`cold-start-${spec.command}`, {
+      description: `${spec.help} (current: ${spec.format(state.config)})`,
+      handler: async (args: string, ctx: ExtensionCommandContext) => {
+        state.latestCtx = ctx;
+        const temp = /(^|\s)--temp(\s|$)/.test(args);
+        const value = args.replace(/(^|\s)--temp(\s|$)/g, " ").trim();
+        if (value === "") {
+          say(
+            ctx,
+            [
+              `cold-start: ${spec.key} is ${spec.format(cfg())}`,
+              `  ${spec.help}`,
+              `  usage: /cold-start-${spec.command} <value> [--temp]`,
+            ].join("\n"),
+          );
+          return;
+        }
+        editSetting(ctx, spec.key, value, temp);
+      },
+    });
+  }
+
   pi.registerCommand("cold-start-now", {
     description: "Force a fast compaction now (bypasses opt-in and gates)",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
@@ -507,6 +573,93 @@ export default function (pi: ExtensionAPI): void {
   });
 
   // ── helpers ─────────────────────────────────────────────────────────────────
+
+  /**
+   * Apply one setting through the shared registry: the same grammar, clamps and
+   * warnings the config file and the natural-language path use, so three surfaces
+   * can never disagree about what a value means.
+   */
+  function editSetting(
+    ctx: ExtensionCommandContext,
+    name: string,
+    raw: string,
+    temp: boolean,
+  ): void {
+    const result = applySetting(state.config, name, raw);
+    if (!result.ok) {
+      say(ctx, `cold-start: ${result.error}`, "warning");
+      return;
+    }
+    const saved = temp ? { ok: true as const, path: "(session only)" } : persistConfig(result.config);
+    if (saved.ok && !temp) state.config = result.config;
+    state.sessionOverrides = temp ? result.config : null;
+    skipAnnouncer.reset();
+    footer(ctx);
+    const notes = result.warnings.length > 0 ? `\n  ${result.warnings.join("\n  ")}` : "";
+    say(
+      ctx,
+      `cold-start: ${result.change.key} ${result.change.before} → ${result.change.after}${temp ? " (this session only)" : ""}${notes}${saved.ok ? "" : `\n  save failed: ${saved.error}`}`,
+      saved.ok && result.warnings.length === 0 ? "info" : "warning",
+    );
+  }
+
+  /** `/cold-start <free text>` — one throwaway inference on the summarizer lane. */
+  async function runInstruction(ctx: ExtensionCommandContext, text: string, temp: boolean): Promise<void> {
+    const config = cfg();
+    const split = config.summarizer.model.split("/");
+    const model =
+      split.length === 2 ? ctx.modelRegistry.find(split[0] ?? "", split[1] ?? "") : undefined;
+    if (model === undefined) {
+      say(
+        ctx,
+        `cold-start: the interpreter runs on the summarizer model, which does not resolve (${config.summarizer.model})`,
+        "warning",
+      );
+      return;
+    }
+    const response = await ctx.modelRegistry.complete(
+      model,
+      {
+        systemPrompt: buildConfigInstructionSystemPrompt(settingHelp(config)),
+        messages: [
+          {
+            role: "user",
+            content: [{ type: "text", text: buildConfigInstructionUserPrompt(text, configSnapshot(config)) }],
+            timestamp: Date.now(),
+          },
+        ],
+      },
+      { cacheRetention: "none", sessionId: uuidv7(), reasoning: "off" } as never,
+    );
+    const instruction = parseConfigInstruction(textOf(response));
+    if (instruction === undefined) {
+      say(ctx, "cold-start: the interpreter returned nothing usable; no settings changed", "warning");
+      return;
+    }
+    if (instruction.changes.length === 0) {
+      say(ctx, `cold-start: nothing changed${instruction.note === undefined ? "" : ` — ${instruction.note}`}`);
+      return;
+    }
+    const batch = applySettings(state.config, instruction.changes);
+    const applied = batch.applied.filter((change) => change.before !== change.after);
+    if (batch.applied.length > 0) {
+      const saved = temp ? { ok: true as const } : persistConfig(batch.config);
+      if (saved.ok) state.config = batch.config;
+      state.sessionOverrides = temp ? batch.config : null;
+      if (!saved.ok) batch.errors.push(`save failed: ${saved.error}`);
+      skipAnnouncer.reset();
+      footer(ctx);
+    }
+    const lines = [
+      applied.length === 0 && batch.applied.length > 0
+        ? "cold-start: already at the requested values"
+        : `cold-start: ${applied.length} setting${applied.length === 1 ? "" : "s"} changed${temp ? " (this session only)" : ""}`,
+      ...applied.map((change) => `  ${change.key}: ${change.before} → ${change.after}`),
+      ...(instruction.note === undefined ? [] : [`  ${instruction.note}`]),
+      ...batch.errors.map((error) => `  ! ${error}`),
+    ];
+    say(ctx, lines.join("\n"), batch.errors.length === 0 ? "info" : "warning");
+  }
 
   function persist(override: Partial<ColdStartConfig>): ReturnType<typeof persistConfig> {
     return persistConfig({ ...state.config, ...override });

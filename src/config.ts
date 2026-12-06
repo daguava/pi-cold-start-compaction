@@ -615,8 +615,10 @@ export interface SettingSpec {
   help: string;
   /** The current value, rendered the way a user would type it back. */
   format(config: ColdStartConfig): string;
-  parse(config: ColdStartConfig, raw: string): { ok: true } | { ok: false; error: string };
+  parse(config: ColdStartConfig, raw: string): SettingParse;
 }
+
+export type SettingParse = { ok: true; warnings?: string[] } | { ok: false; error: string };
 
 export interface AppliedChange {
   key: string;
@@ -636,7 +638,13 @@ export interface BatchApply {
 
 /** `50000`, `50k`, `1.5M`, `50,000` — plain counts with a human suffix. */
 function parseCount(raw: string): number | undefined {
-  const t = raw.trim().toLowerCase().replace(/[_,]/g, "");
+  // Tolerate the words this module itself renders ("50,000 tokens"), so a shown
+  // value can be typed straight back.
+  const t = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[_,]/g, "")
+    .replace(/\s*(tokens?|tok|percent|%)$/, "");
   const m = /^(\d+(?:\.\d+)?)\s*([km])?$/.exec(t);
   if (m === null) return undefined;
   const n = Number(m[1]);
@@ -708,8 +716,9 @@ function splitList(raw: string): string[] {
 }
 
 function parseGlobListText(raw: string, key: string): { values: string[]; warnings: string[] } {
+  // The formatter renders an empty list as "(none)", so both sentinels clear it.
   const t = raw.trim().toLowerCase();
-  if (t === "" || t === "none" || t === "(none)") return { values: [], warnings: [] };
+  if (t === "none" || t === "(none)") return { values: [], warnings: [] };
   const warnings: string[] = [];
   const values = parseOptInList(splitList(raw), warnings, key) ?? [];
   return { values, warnings };
@@ -726,14 +735,23 @@ function formatMs(ms: number): string {
   return `${ms}ms`;
 }
 
-function parseOptInText(config: ColdStartConfig, raw: string): { ok: true } | { ok: false; error: string } {
+function parseOptInText(config: ColdStartConfig, raw: string): SettingParse {
   const { values, warnings } = parseGlobListText(raw, "optIn");
+  // A rejected entry is never silent: if anything was dropped, say so, even when
+  // the rest of the list was accepted (a silently narrowed opt-in list reads as
+  // "it just never fires").
   if (values.length === 0 && warnings.length > 0) return { ok: false, error: warnings.join("; ") };
-  if (values.length === 0 && raw.trim().toLowerCase() !== "none") {
+  if (values.length === 0) {
+    const t = raw.trim().toLowerCase();
+    // "" is a forgotten argument, not a request to clear; only sentinels clear.
+    if (t === "none" || t === "(none)") {
+      config.optIn = [];
+      return { ok: true };
+    }
     return { ok: false, error: "no usable opt-in pattern in that value" };
   }
   config.optIn = values;
-  return { ok: true };
+  return warnings.length > 0 ? { ok: true, warnings } : { ok: true };
 }
 
 export const SETTINGS: readonly SettingSpec[] = [
@@ -998,7 +1016,7 @@ export function applySetting(config: ColdStartConfig, name: string, raw: string)
   const parsed = spec.parse(next, raw);
   if (!parsed.ok) return { ok: false, config, error: parsed.error };
   const after = spec.format(next);
-  const warnings = useWarnings(next);
+  const warnings = [...(parsed.warnings ?? []), ...useWarnings(next)];
   return { ok: true, config: next, change: { key: spec.key, before, after }, warnings };
 }
 

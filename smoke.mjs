@@ -97,7 +97,9 @@ const makeCtx = (m, percent = 35, overrides = {}) => {
       [DEEPSEEK, QWEN4, QWEN27].find((c) => c.provider === provider && c.id === id),
     getAvailable: () => [DEEPSEEK, QWEN4, QWEN27],
     complete: async () => {
-      throw new Error("smoke: no inference allowed");
+      const canned = completions.shift();
+      if (canned === undefined) throw new Error("smoke: no inference allowed");
+      return canned;
     },
   },
     sessionManager: { getEntries: () => [] },
@@ -108,6 +110,8 @@ const makeCtx = (m, percent = 35, overrides = {}) => {
 };
 
 const compactCalls = [];
+/** Canned replies for the ONE caller that must generate: the config interpreter. */
+const completions = [];
 
 // Isolate state: this harness fires /cold-start on|off and /cold-start-model, which
 // PERSIST. Point the extension at a throwaway config so a run never rewrites the
@@ -384,6 +388,111 @@ await fire(
 );
 check("disabled extension never compacts", compactCalls.length === 0, JSON.stringify(compactCalls));
 await commands.get("cold-start").handler("on", makeCtx(DEEPSEEK));
+
+// ── 12. settings surface: per-key commands + natural language ───────────────
+const expectedCommands = [
+  "cold-start",
+  "cold-start-model",
+  "cold-start-now",
+  "cold-start-opt-in",
+  "cold-start-min-context",
+  "cold-start-floor",
+  "cold-start-min-prompt",
+  "cold-start-cooldown",
+  "cold-start-on-restore",
+  "cold-start-notify",
+  "cold-start-fallbacks",
+  "cold-start-thinking",
+  "cold-start-max-tokens",
+  "cold-start-timeout",
+];
+check(
+  "every setting has a slash command",
+  expectedCommands.every((name) => commands.has(name)),
+  [...commands.keys()].join(","),
+);
+check(
+  "registry commands describe their current value",
+  commands.get("cold-start-floor").description.includes("current:"),
+  commands.get("cold-start-floor").description,
+);
+
+notices.length = 0;
+await commands.get("cold-start-cooldown").handler("2m", makeCtx(DEEPSEEK));
+check(
+  "a per-key command applies and echoes the change",
+  seen("cooldownMs").some((n) => n.includes("→ 2m")),
+  JSON.stringify(notices),
+);
+notices.length = 0;
+await commands.get("cold-start-cooldown").handler("", makeCtx(DEEPSEEK));
+check(
+  "an empty argument reports the current value instead of clearing it",
+  seen("cooldownMs is").length === 1,
+  JSON.stringify(notices),
+);
+notices.length = 0;
+await commands.get("cold-start-opt-in").handler("a/x, *", makeCtx(DEEPSEEK));
+check(
+  "a dropped glob is surfaced, not silently swallowed",
+  notices.some((n) => n.includes("over-match") || n.includes("wildcard")),
+  JSON.stringify(notices),
+);
+await commands.get("cold-start-opt-in").handler("*deepseek*", makeCtx(DEEPSEEK));
+
+notices.length = 0;
+await commands.get("cold-start").handler("set optIn *deepseek*", makeCtx(DEEPSEEK));
+check(
+  "the generic set verb reaches any key",
+  seen("optIn").some((n) => n.includes("*deepseek*")),
+  JSON.stringify(notices),
+);
+notices.length = 0;
+await commands.get("cold-start").handler("set", makeCtx(DEEPSEEK));
+check("a bare set prints its usage", seen("usage").length === 1, JSON.stringify(notices));
+
+notices.length = 0;
+await commands.get("cold-start").handler("help", makeCtx(DEEPSEEK));
+check("help lists the generated commands", notices.some((n) => n.includes("cold-start-max-tokens")), JSON.stringify(notices).slice(0, 200));
+
+notices.length = 0;
+completions.push({
+  role: "assistant",
+  content: [{ type: "text", text: 'Here you go:\n```json\n{"changes":[{"key":"floor","value":"10%"},{"key":"opt-in","value":"*deepseek*"},{"key":"nope","value":"x"}],"note":"floor and opt-in updated"}\n```' }],
+  usage: { input: 900, output: 60, cacheRead: 0, cacheWrite: 0, totalTokens: 960 },
+  provider: "bigwunkus-basalt",
+  model: "qwen-3.8-27b-basalt-nvfp4",
+  stopReason: "stop",
+  timestamp: Date.now(),
+  api: "openai-completions",
+});
+await commands.get("cold-start").handler("set the floor to 10% and opt in all deepseek models", makeCtx(DEEPSEEK));
+check(
+  "natural language applies the valid changes",
+  seen("coldFloor: 20% → 10%").length === 1,
+  JSON.stringify(notices),
+);
+check(
+  "natural language reports the rejected guess",
+  notices.some((n) => n.includes("! nope: unknown setting")),
+  JSON.stringify(notices),
+);
+check("natural language reports the note", seen("floor and opt-in updated").length === 1, JSON.stringify(notices));
+check("natural language does not touch the conversation model", compactCalls.length === 0, JSON.stringify(compactCalls));
+
+notices.length = 0;
+completions.push({
+  role: "assistant",
+  content: [{ type: "text", text: "I could not tell what to change." }],
+  usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15 },
+  provider: "bigwunkus-basalt",
+  model: "qwen-3.8-27b-basalt-nvfp4",
+  stopReason: "stop",
+  timestamp: Date.now(),
+  api: "openai-completions",
+});
+await commands.get("cold-start").handler("vague request please", makeCtx(DEEPSEEK));
+check("an unusable interpreter reply changes nothing", seen("nothing usable").length === 1, JSON.stringify(notices));
 
 console.log(`\npassed ${ok.length}:`);
 for (const line of ok) console.log(`  ✓ ${line}`);
