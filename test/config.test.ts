@@ -150,7 +150,7 @@ describe("defaults when no config file exists (SPEC §6)", () => {
     );
     assert.deepEqual(DEFAULTS.summarizer.fallbacks, []);
     assert.equal(DEFAULTS.retention, "pi");
-    assert.equal(DEFAULTS.notify, true);
+    assert.equal("notify" in DEFAULTS, false, "notices are gone, so the setting is gone");
   });
 
   test("each load returns independent objects, so a caller cannot alias DEFAULTS", () => {
@@ -234,7 +234,6 @@ describe("bad types per key produce a warning and keep the default (SPEC §6)", 
     { key: "minPromptTokens", json: '{"minPromptTokens":"soon"}', expect: (c) => c.minPromptTokens },
     { key: "cooldownMs", json: '{"cooldownMs":"never"}', expect: (c) => c.cooldownMs },
     { key: "onRestore", json: '{"onRestore":"yes"}', expect: (c) => c.onRestore },
-    { key: "notify", json: '{"notify":1}', expect: (c) => c.notify },
   ] as const;
 
   for (const [index, bad] of BAD.entries()) {
@@ -325,7 +324,6 @@ describe("bad types per key produce a warning and keep the default (SPEC §6)", 
           timeoutMs: 60_000,
         },
         retention: "pi",
-        notify: false,
       }),
     );
     assert.deepEqual(warnings, []);
@@ -346,7 +344,6 @@ describe("bad types per key produce a warning and keep the default (SPEC §6)", 
         timeoutMs: 60_000,
       },
       retention: "pi",
-      notify: false,
     });
   });
 });
@@ -508,7 +505,6 @@ describe("PI_COLD_START_* env overrides win over the file (SPEC §6)", () => {
     cooldownMs: 5_000,
     onRestore: false,
     summarizer: { model: "file/summarizer" },
-    notify: true,
   });
 
   test("PI_COLD_START_ENABLED=false overrides a true file value", () => {
@@ -588,10 +584,9 @@ describe("PI_COLD_START_* env overrides win over the file (SPEC §6)", () => {
 
   test("PI_COLD_START_ON_RESTORE and PI_COLD_START_NOTIFY override the file", () => {
     const { config } = load(FILE, {
-      env: { PI_COLD_START_ON_RESTORE: "true", PI_COLD_START_NOTIFY: "no" },
+      env: { PI_COLD_START_ON_RESTORE: "true" },
     });
     assert.equal(config.onRestore, true);
-    assert.equal(config.notify, false);
   });
 
   test("every env override applied at once yields a fully overridden config", () => {
@@ -626,7 +621,6 @@ describe("PI_COLD_START_* env overrides win over the file (SPEC §6)", () => {
         timeoutMs: 180_000,
       },
       retention: "pi",
-      notify: false,
     });
   });
 
@@ -701,7 +695,6 @@ describe("persistConfig -> readConfigFile round-trip (SPEC §6, §11)", () => {
         timeoutMs: 240_000,
       },
       retention: "pi",
-      notify: false,
     };
   }
 
@@ -713,7 +706,7 @@ describe("persistConfig -> readConfigFile round-trip (SPEC §6, §11)", () => {
     // So the six keys below are written where the reader never looks and silently
     // revert to the defaults on read — with an empty warnings array.
     // Expected: the round-tripped config deep-equals the persisted one.
-    // Actual: version/enabled/summarizer/retention/notify survive; the six
+    // Actual: version/enabled/summarizer/retention survive; the six
     // trigger + optIn fields come back as defaults, warnings = [].      "while applyFile reads flat keys, so 6 fields revert to defaults on readConfigFile",
   }, () => {
     const dir = tmpCase("cold-start-rt-");
@@ -757,7 +750,6 @@ describe("persistConfig -> readConfigFile round-trip (SPEC §6, §11)", () => {
       minPromptTokens: 12_000,
       cooldownMs: 90_000,
       onRestore: true,
-      notify: false,
     });
     const { config, warnings } = load(flat);
     assert.deepEqual(warnings, []);
@@ -768,7 +760,6 @@ describe("persistConfig -> readConfigFile round-trip (SPEC §6, §11)", () => {
     assert.equal(config.minPromptTokens, 12_000);
     assert.equal(config.cooldownMs, 90_000);
     assert.equal(config.onRestore, true);
-    assert.equal(config.notify, false);
   });
 
   test("persist writes atomically: the file is complete JSON, no temp file left behind", () => {
@@ -906,8 +897,8 @@ function reject(config: ColdStartConfig, name: string, raw: string): string {
 }
 
 /** Read a boolean setting without indexing the config by a string. */
-function boolValue(config: ColdStartConfig, key: "enabled" | "notify" | "onRestore"): boolean {
-  return key === "enabled" ? config.enabled : key === "notify" ? config.notify : config.onRestore;
+function boolValue(config: ColdStartConfig, key: "enabled" | "onRestore"): boolean {
+  return key === "enabled" ? config.enabled : config.onRestore;
 }
 
 /** A config that differs from the defaults on every setting, formatting cleanly. */
@@ -920,7 +911,6 @@ function customConfig(): ColdStartConfig {
     minPromptTokens: 12_000,
     cooldownMs: 90_000,
     onRestore: true,
-    notify: false,
     summarizer: {
       model: "backup/model",
       fallbacks: ["backup/model-two"],
@@ -934,8 +924,8 @@ function customConfig(): ColdStartConfig {
 // ------------------------------------------- registry shape and lookup ------
 
 describe("settings registry: shape and addressability (SPEC §7)", () => {
-  test("SETTINGS lists exactly the thirteen documented settings in order", () => {
-    assert.equal(SETTINGS.length, 13);
+  test("SETTINGS lists exactly the twelve documented settings in order", () => {
+    assert.equal(SETTINGS.length, 12, "notify was retired with unsolicited notices");
     assert.deepEqual(SETTING_KEYS, [
       "optIn",
       "minContext",
@@ -943,7 +933,6 @@ describe("settings registry: shape and addressability (SPEC §7)", () => {
       "minPromptTokens",
       "cooldownMs",
       "onRestore",
-      "notify",
       "enabled",
       "summarizer.model",
       "summarizer.fallbacks",
@@ -1016,7 +1005,6 @@ describe("settings registry: shape and addressability (SPEC §7)", () => {
       ["min", "minContext"],
       ["cap", "summarizer.maxTokens"],
       ["backup model", "summarizer.fallbacks"],
-      ["notify", "notify"],
       ["enabled", "enabled"],
       ["resume", "onRestore"],
       ["timeout", "summarizer.timeoutMs"],
@@ -1190,7 +1178,7 @@ describe("settings grammar: booleans (SPEC §7)", () => {
   test("every boolean setting accepts the documented spellings, case-insensitively", () => {
     const TRUE_WORDS = ["on", "ON", " true ", "yes", "enable", "enabled", "1"];
     const FALSE_WORDS = ["off", " Off ", "false", "no", "disable", "disabled", "0"];
-    const KEYS = ["enabled", "notify", "onRestore"] as const;
+    const KEYS = ["enabled", "onRestore"] as const;
     for (const key of KEYS) {
       for (const raw of TRUE_WORDS) {
         assert.equal(boolValue(accept(baseConfig(), key, raw), key), true, `${key}=${raw}`);
@@ -1202,7 +1190,7 @@ describe("settings grammar: booleans (SPEC §7)", () => {
   });
 
   test("every boolean setting rejects non-boolean words", () => {
-    const KEYS = ["enabled", "notify", "onRestore"] as const;
+    const KEYS = ["enabled", "onRestore"] as const;
     for (const key of KEYS) {
       for (const raw of ["maybe", "", "2", "onnn"]) {
         assert.match(reject(baseConfig(), key, raw), /expected on\/off/, `${key}=${raw}`);
@@ -1383,7 +1371,6 @@ describe("applySetting is a pure, copy-on-write edit (SPEC §7)", () => {
       ["minPromptTokens", "12000"],
       ["cooldownMs", "2m"],
       ["onRestore", "on"],
-      ["notify", "off"],
       ["enabled", "off"],
       ["summarizer.model", "backup/model"],
       ["summarizer.fallbacks", "backup/one, backup/two"],
@@ -1557,7 +1544,6 @@ describe("configSnapshot renders one editable line per setting (SPEC §7)", () =
   test("booleans render on/off and durations render in their shortest unit", () => {
     const config = baseConfig({
       enabled: false,
-      notify: false,
       onRestore: true,
       cooldownMs: 90_000,
       summarizer: { ...DEFAULTS.summarizer, timeoutMs: 500 },
@@ -1570,7 +1556,6 @@ describe("configSnapshot renders one editable line per setting (SPEC §7)", () =
     );
     assert.equal(byKey.get("version"), "1");
     assert.equal(byKey.get("enabled"), "off");
-    assert.equal(byKey.get("notify"), "off");
     assert.equal(byKey.get("onRestore"), "on");
     assert.equal(byKey.get("cooldownMs"), "90s");
     assert.equal(byKey.get("summarizer.timeoutMs"), "500ms");

@@ -58,7 +58,6 @@ export interface ColdStartConfig {
   };
   /** v1 always defers to pi's keepRecentTokens policy. */
   retention: "pi";
-  notify: boolean;
 }
 
 export interface ConfigResult {
@@ -88,7 +87,6 @@ export const DEFAULTS: ColdStartConfig = {
     timeoutMs: 180_000,
   },
   retention: "pi",
-  notify: true,
 };
 
 export const MIN_CONTEXT_PERCENT_MIN = 1;
@@ -380,9 +378,8 @@ export function applyFile(
     warnings.push('"retention" only supports "pi" in v1 — pi\'s keepRecentTokens policy applies');
   }
 
-  const notify = parseBool(file.notify);
-  if (notify !== undefined) config.notify = notify;
-  else if ("notify" in file) warnings.push('"notify" is not a boolean — using default');
+  // "notify" is a retired key: the extension no longer emits unsolicited notices.
+  // A stale value in an existing file is ignored, not reported, so upgrades are quiet.
 }
 
 function envBool(
@@ -390,7 +387,7 @@ function envBool(
   key: string,
   config: ColdStartConfig,
   warnings: string[],
-  target: "enabled" | "onRestore" | "notify",
+  target: "enabled" | "onRestore",
 ): void {
   const raw = env[key];
   if (raw === undefined || raw === "") return;
@@ -425,7 +422,6 @@ export function applyEnv(
 ): void {
   envBool(env, "PI_COLD_START_ENABLED", config, warnings, "enabled");
   envBool(env, "PI_COLD_START_ON_RESTORE", config, warnings, "onRestore");
-  envBool(env, "PI_COLD_START_NOTIFY", config, warnings, "notify");
 
   const minPct = env.PI_COLD_START_MIN_CONTEXT_PERCENT;
   if (minPct !== undefined && minPct !== "") {
@@ -543,7 +539,6 @@ export function serializeConfig(config: ColdStartConfig): string {
     },
     summarizer: { ...config.summarizer },
     retention: config.retention,
-    notify: config.notify,
   };
   return `${JSON.stringify(out, null, 2)}\n`;
 }
@@ -825,19 +820,6 @@ export const SETTINGS: readonly SettingSpec[] = [
       const b = parseBoolText(raw);
       if (b === undefined) return { ok: false, error: `expected on/off, got "${raw}"` };
       c.onRestore = b;
-      return { ok: true };
-    },
-  },
-  {
-    key: "notify",
-    command: "notify",
-    aliases: ["notifications", "notify", "announce", "messages"],
-    help: `show notices when a compaction starts, finishes or fails`,
-    format: (c) => (c.notify ? "on" : "off"),
-    parse: (c, raw) => {
-      const b = parseBoolText(raw);
-      if (b === undefined) return { ok: false, error: `expected on/off, got "${raw}"` };
-      c.notify = b;
       return { ok: true };
     },
   },

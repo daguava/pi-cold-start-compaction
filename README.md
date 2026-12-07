@@ -96,8 +96,7 @@ new code is imported.
     "maxTokens": null,
     "timeoutMs": 180000
   },
-  "retention": "pi",
-  "notify": true
+  "retention": "pi"
 }
 ```
 
@@ -142,7 +141,7 @@ Environment overrides (highest precedence):
 `PI_COLD_START_ENABLED`, `PI_COLD_START_OPT_IN`, `PI_COLD_START_MIN_CONTEXT_PERCENT`,
 `PI_COLD_START_COLD_FLOOR_PERCENT`, `PI_COLD_START_COLD_FLOOR_TOKENS`,
 `PI_COLD_START_MIN_PROMPT_TOKENS`, `PI_COLD_START_COOLDOWN_MS`,
-`PI_COLD_START_ON_RESTORE`, `PI_COLD_START_SUMMARIZER`, `PI_COLD_START_NOTIFY`.
+`PI_COLD_START_ON_RESTORE`, `PI_COLD_START_SUMMARIZER`.
 
 Bad values never throw: they degrade to the default and print one warning.
 
@@ -173,7 +172,6 @@ and the English path use, so all three can never disagree about a value: `set`
 | `/cold-start-min-prompt` | `trigger.minPromptTokens` | `8000` |
 | `/cold-start-cooldown` | `trigger.cooldownMs` | `90s` or `2m` |
 | `/cold-start-on-restore` | `trigger.onRestore` | `on` / `off` |
-| `/cold-start-notify` | `notify` | `on` / `off` |
 | `/cold-start-fallbacks` | `summarizer.fallbacks` | `provider/id, provider/id` |
 | `/cold-start-thinking` | `summarizer.thinkingLevel` | `session`, `off`, `high` |
 | `/cold-start-max-tokens` | `summarizer.maxTokens` | `none` (pi's own default) or `16000` |
@@ -184,11 +182,11 @@ anything; add `--temp` to any of them for a session-only edit. Values accept
 human units (`50k`, `2m`, `1.5m`, `50,000`), are clamped to their documented
 ranges, and a rejected value never leaves a partial change behind.
 
-Notices are deliberately quiet: routine per-turn skips (Tier B) never notify, and a
-Tier A skip notifies once per reason and then stays silent for ten minutes. Pi's
-`notify()` writes permanently into the session log rather than showing a fading
-toast, so anything routine has to stay out of it. Every evaluation is still
-visible in `/cold-start status`.
+The extension emits **no unsolicited notices**. Pi's own compaction line is the
+visible signal that something happened; the footer shows armed/idle, and
+`/cold-start status` carries everything else — the gate verdict, the last five
+decisions, and a short log of anything that went wrong. In a new conversation,
+nothing is announced at all.
 
 The status footer shows `❄ cold-start armed · qwen4/… · floor 20%` while enabled.
 

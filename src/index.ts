@@ -50,7 +50,6 @@ import {
   evaluateModelSelect,
   evaluateTurnEnd,
   isOptedInGlob,
-  SkipAnnouncer,
   hitOutputCap,
   formatRatio,
   formatTokens,
@@ -83,6 +82,12 @@ interface State {
   latestCtx: ExtensionContext | null;
   /** Set by /cold-start-now, consumed by the next session_before_compact. */
   forceNext: boolean;
+  /**
+   * What the extension wanted to say. Nothing is pushed at the user unsolicited:
+   * this is the record /cold-start status shows, so a failure is discoverable
+   * without a notice landing in the session log.
+   */
+  events: { at: number; text: string; kind: "info" | "warning" | "error" }[];
 }
 
 interface AutocompleteItemLike {
@@ -104,9 +109,8 @@ export default function (pi: ExtensionAPI): void {
     lastAssistant: undefined,
     latestCtx: null,
     forceNext: false,
+    events: [],
   };
-
-  const skipAnnouncer = new SkipAnnouncer();
 
   /** Effective config: file value overlaid by this session's /cold-start edits. */
   const cfg = (): ColdStartConfig => {
@@ -122,9 +126,10 @@ export default function (pi: ExtensionAPI): void {
     };
   };
 
-  const notify = (ctx: ExtensionContext, text: string, kind: "info" | "warning" | "error" = "info"): void => {
-    if (!cfg().notify) return;
-    ctx.ui.notify(text, kind);
+  /** Record one implicit finding. Never shown unsolicited; /cold-start status prints it. */
+  const logEvent = (text: string, kind: "info" | "warning" | "error" = "info"): void => {
+    state.events.push({ at: Date.now(), text, kind });
+    if (state.events.length > 12) state.events.shift();
   };
 
   const say = (ctx: ExtensionContext, text: string, kind: "info" | "warning" | "error" = "info"): void => {
@@ -159,7 +164,7 @@ export default function (pi: ExtensionAPI): void {
     state.latestCtx = ctx;
     resetRun(ctx);
     footer(ctx);
-    for (const warning of state.warnings) ctx.ui.notify(`cold-start: ${warning}`, "warning");
+    for (const warning of state.warnings) logEvent(warning, "warning");
     state.warnings = [];
   });
 
@@ -596,7 +601,6 @@ export default function (pi: ExtensionAPI): void {
     const saved = temp ? { ok: true as const, path: "(session only)" } : persistConfig(result.config);
     if (saved.ok && !temp) state.config = result.config;
     state.sessionOverrides = temp ? result.config : null;
-    skipAnnouncer.reset();
     footer(ctx);
     const notes = result.warnings.length > 0 ? `\n  ${result.warnings.join("\n  ")}` : "";
     say(
@@ -650,8 +654,7 @@ export default function (pi: ExtensionAPI): void {
       if (saved.ok) state.config = batch.config;
       state.sessionOverrides = temp ? batch.config : null;
       if (!saved.ok) batch.errors.push(`save failed: ${saved.error}`);
-      skipAnnouncer.reset();
-      footer(ctx);
+        footer(ctx);
     }
     const lines = [
       applied.length === 0 && batch.applied.length > 0
@@ -683,34 +686,36 @@ export default function (pi: ExtensionAPI): void {
     });
   }
 
-  /** Quiet, opt-in-gated explanation of a skip (the decision log keeps the detail). */
+  /**
+   * Record an explanation. Skips are already in the decision log; this captures the
+   * free-text ones (a failed summary, a fallback, a save failure) for /cold-start
+   * status. Nothing here reaches the session log on its own.
+   */
   function note(
-    ctx: ExtensionContext,
+    _ctx: ExtensionContext,
     evaluation: TriggerEvaluation | undefined,
     text?: string,
     kind: "info" | "warning" | "error" = "info",
   ): void {
     const body = text ?? evaluation?.skip?.detail;
-    if (body === undefined) return;
-    // Skip notices go through the announcer; explicit messages always show.
-    if (text === undefined && evaluation !== undefined) {
-      if (!skipAnnouncer.shouldAnnounce(evaluation.tier, evaluation.skip)) return;
-    }
-    notify(ctx, `cold-start: ${body}`, kind);
+    if (body === undefined || evaluation !== undefined) return;
+    logEvent(body, kind);
   }
 
   function fireCompaction(ctx: ExtensionContext, evaluation: TriggerEvaluation): void {
     state.inFlight = true;
-    // pi's own compaction notice is terse; say why this one started, since a
-    // cross-lane summarizer makes the gateway swap engines mid-turn.
-    notify(ctx, `cold-start tier ${evaluation.tier}: ${evaluation.reason ?? "triggered"}`);
+    // The reason is recorded, not announced: pi's own compaction line is the
+    // visible signal, and the footer plus /cold-start status carry the detail.
+    logEvent(`tier ${evaluation.tier}: ${evaluation.reason ?? "triggered"}`);
     ctx.compact({
       onComplete: () => {
         state.inFlight = false;
       },
       onError: (error: Error) => {
         state.inFlight = false;
-        say(ctx, `cold-start: compaction failed — ${error.message}`, "error");
+        // Automatic compactions fail silently for the user: pi falls back to its
+        // own compaction, and the failure is in the event log for /cold-start status.
+        logEvent(`compaction failed — ${error.message}; pi's built-in compaction handles it`, "error");
       },
     });
   }
@@ -862,6 +867,13 @@ function statusReport(ctx: ExtensionContext, state: State, config: ColdStartConf
     `last turn: ${state.lastAssistant === undefined ? "none observed" : `cache hit ${formatRatio(ratioOf(state.lastAssistant.usage))} of ${formatTokens(promptTokensOfLocal(state.lastAssistant.usage))} prompt tokens`}`,
     `decisions: ${state.decisions.countByAction("compact")} compaction(s), ${state.decisions.countByAction("skip")} skip(s) in the log`,
   ];
+  if (state.events.length > 0) {
+    lines.push("events (not announced):");
+    for (const event of state.events.slice(-4)) {
+      const kind = event.kind === "info" ? "" : ` [${event.kind}]`;
+      lines.push(`  ${formatClockTime(event.at)} ${event.text}${kind}`);
+    }
+  }
   if (last.length > 0) {
     lines.push("recent:");
     for (const entry of last) {

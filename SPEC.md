@@ -122,19 +122,20 @@ Every evaluation is recorded: tier, reason, prompt tokens, hit ratio, context
 percent, action. `/cold-start status` shows the last five. No dump on promotion;
 the record exists for trust-building.
 
-**Notices are gated separately**, because pi's `notify()` writes permanently into
-the session log rather than showing a fading toast — there is no transient surface
-to use, so anything routine has to stay quiet:
+**The extension emits no unsolicited notices.** Pi's `notify()` writes permanently
+into the session log and has no fading-toast variant, so the only way to keep a long
+session readable is to say nothing unprompted. Pi's own compaction line is the
+visible signal that a compaction happened; the footer carries armed/idle, and
+`/cold-start status` carries the rest:
 
-- Tier B runs every turn, so its skips **never** notify. A per-turn "context 18.1%
-  is below the minimum" fills the log with noise; that is exactly what the first
-  live session produced before this rule existed.
-- A Tier A skip (a user-initiated model change) notifies **once per skip kind**,
-  then stays silent for 10 minutes on repeats. Three swaps to a non-opted model
-  produce one notice, not three.
-- Compaction start, completion and failure always notify — those are events the
-  operator must see, especially the cross-lane engine swap.
-- The full detail is always available on demand through `/cold-start status`.
+- every evaluation is in the decision log, including the ones that skipped and why;
+- free-text findings (a failed summary, a fallback, a save failure, a config
+  warning) go to a short in-memory event log that `/cold-start status` prints under
+  "events (not announced)";
+- replies to an explicit command are answers, not notices, so those still print.
+
+A brand-new conversation therefore says nothing at all: "context 0.0% is below the
+minimum" is true, expected, and useless.
 
 ## 4. Compaction content contract
 
@@ -238,8 +239,7 @@ bad file degrades to defaults and never throws.
     "maxTokens": null,
     "timeoutMs": 180000
   },
-  "retention": "pi",
-  "notify": true
+  "retention": "pi"
 }
 ```
 
@@ -354,7 +354,7 @@ pi-cold-start-compaction/
   package.json          npm @daguava/pi-cold-start-compaction, "pi": { extensions: ["src/index.ts"] }
   SPEC.md               this document
   README.md             install, config, commands, troubleshooting
-  src/index.ts          pi API only: events, hook, commands, notify/status
+  src/index.ts          pi API only: events, hook, commands, status line
   src/config.ts         load/validate/clamp/persist; pure except fs
   src/cold.ts           pure: hit-ratio math, expected-prefix, model-change, decision record
   src/prompt.ts         pure: summary prompt, schema, previous-summary carry-forward

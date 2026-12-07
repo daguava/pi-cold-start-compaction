@@ -534,27 +534,6 @@ export function hitOutputCap(response: AssistantMessage, budget: number, signal:
   return spent >= budget;
 }
 
-export class SkipAnnouncer {
-  private readonly announced = new Map<string, number>();
-
-  constructor(private readonly repeatMs: number = 10 * 60_000) {}
-
-  shouldAnnounce(tier: TriggerTier, skip: SkipReason | undefined, now: number = Date.now()): boolean {
-    if (skip === undefined) return false;
-    if (tier === "B") return false;
-    const key = `${tier}:${skip.kind}`;
-    const last = this.announced.get(key);
-    if (last !== undefined && now - last < this.repeatMs) return false;
-    this.announced.set(key, now);
-    return true;
-  }
-
-  /** Forget a kind, so the next occurrence announces again (used on config change). */
-  reset(): void {
-    this.announced.clear();
-  }
-}
-
 export class DecisionLog {
   private readonly entries: DecisionRecord[] = [];
 

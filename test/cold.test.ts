@@ -32,7 +32,6 @@ import {
   invalidOptInPatterns,
   promptTokensOf,
   qualifyModelRef,
-  SkipAnnouncer,
   thresholdRatio,
   thresholdTokens,
   usageCounts,
@@ -797,47 +796,5 @@ describe("Tier B (SPEC §3.2) — reactive compaction on measured cold evidence"
     // sessions quiet, not the ratio.
     assertSkips(tierB({ usage: COLD_USAGE, contextPercent: 5 }), "context-below-minimum");
     assertFires(tierB({ usage: COLD_USAGE, contextPercent: 25 }));
-  });
-});
-
-// ------------------------------------- skip announcements (§3.3) ------------
-
-describe("SkipAnnouncer — routine skips stay out of the session log", () => {
-  const skip = (kind: SkipReason["kind"]): SkipReason => ({ kind, detail: "d" });
-
-  test("Tier B skips never announce, because they run once per turn", () => {
-    const announcer = new SkipAnnouncer();
-    for (let i = 0; i < 20; i++) {
-      assert.equal(announcer.shouldAnnounce("B", skip("context-below-minimum"), 1_000 + i), false);
-    }
-    assert.equal(announcer.shouldAnnounce("B", skip("warm"), 1_000), false);
-    assert.equal(announcer.shouldAnnounce("B", undefined, 1_000), false);
-  });
-
-  test("a Tier A skip announces once, then stays quiet inside the window", () => {
-    const announcer = new SkipAnnouncer(10 * 60_000);
-    assert.equal(announcer.shouldAnnounce("A", skip("not-opted-in"), 0), true);
-    assert.equal(announcer.shouldAnnounce("A", skip("not-opted-in"), 5_000), false);
-    assert.equal(announcer.shouldAnnounce("A", skip("not-opted-in"), 599_999), false);
-    assert.equal(announcer.shouldAnnounce("A", skip("not-opted-in"), 600_000), true, "window elapsed");
-  });
-
-  test("a different skip kind announces immediately", () => {
-    const announcer = new SkipAnnouncer(10 * 60_000);
-    assert.equal(announcer.shouldAnnounce("A", skip("not-opted-in"), 0), true);
-    assert.equal(announcer.shouldAnnounce("A", skip("context-below-minimum"), 1), true);
-    assert.equal(announcer.shouldAnnounce("A", skip("cooldown"), 2), true);
-  });
-
-  test("reset() re-arms every kind", () => {
-    const announcer = new SkipAnnouncer(10 * 60_000);
-    assert.equal(announcer.shouldAnnounce("A", skip("cooldown"), 0), true);
-    assert.equal(announcer.shouldAnnounce("A", skip("cooldown"), 1), false);
-    announcer.reset();
-    assert.equal(announcer.shouldAnnounce("A", skip("cooldown"), 2), true);
-  });
-
-  test("an absent skip never announces", () => {
-    assert.equal(new SkipAnnouncer().shouldAnnounce("A", undefined, 0), false);
   });
 });

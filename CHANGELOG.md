@@ -15,6 +15,7 @@ Not published to npm yet; versions track the local extension.
   one plain-English instruction translated by a throwaway inference.
 - Opt-in patterns support `*` wildcards, with guards against patterns that would
   opt in every model.
-- Notices are quiet: routine per-turn skips never notify and repeated Tier A
-  skips debounce for ten minutes.
+- No unsolicited notices at all. Pi's own compaction line is the visible signal;
+  the footer shows armed/idle and `/cold-start status` carries the decisions plus
+  a short log of anything that went wrong. The `notify` setting is retired.
 - No output cap on the summary by default, matching pi's own compaction.
