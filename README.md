@@ -1,11 +1,13 @@
 # pi-cold-start-compaction
 
-Compacts a Pi session **only when its prompt cache is provably cold**, and writes
-the summary on a fast local model instead of the slow conversation model.
+**Compacts a Pi session exactly when its prompt cache is provably cold — you opt
+in the models that should trigger it, and a fast, cheap model of your choosing
+writes the summary first, so a full 400k-token re-prefill becomes a ~20k one and
+your expensive reasoning lane never pays for the whole prefix again.**
 
-The problem it removes: a 400k-token session on a slow reasoning lane pays the
-full 400k prefill the moment its KV prefix is gone. Compacting down to ~20k first
-turns that into a 20k prefill, and the slow model never sees the 400k.
+A slow reasoning lane pays the entire context prefill the moment its KV prefix is
+gone; compacting down to ~20k first turns that wait into a fraction of itself and
+hands the writing to a model that costs you almost nothing.
 
 It is a Pi-native extension. It needs no gateway, no engine endpoints, and no
 provider-specific API — everything it reads comes from Pi's own event and usage
@@ -26,7 +28,7 @@ surface, so it works on any OpenAI-compatible lane.
   and reads only that file. Env overrides live in the `PI_COLD_START_*`
   namespace.
 - Never mutates a host object: all mutable state (in-flight flag, cooldown,
-  force-next, decision log, announced skips) lives in the extension's own
+  force-next, decision log, event log) lives in the extension's own
   closure, not attached to `ctx` or `pi`.
 - The natural-language command runs one local inference and nothing else; it
   cannot reach a conversation, a tool, or the active model's history.
