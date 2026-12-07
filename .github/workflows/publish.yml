@@ -45,4 +45,9 @@ jobs:
 
       - name: Publish with a provenance attestation
         if: steps.check.outputs.skip != 'true'
+        env:
+          # First release only: npm refuses trusted-publisher setup for a package
+          # that does not exist yet. Once @daguava/pi-cold-start-compaction exists,
+          # `npm trust github` takes over and this secret can be deleted.
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish --provenance --access public
