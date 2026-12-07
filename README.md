@@ -53,25 +53,21 @@ it is evicted; there is no five-minute TTL to time against.
 
 ## Install
 
-Not on npm yet — install from a checkout:
+```bash
+pi install npm:@daguava/pi-cold-start-compaction
+```
+
+To track a checkout instead — live edits take effect after the session reloads:
 
 ```bash
 git clone https://github.com/daguava/pi-cold-start-compaction.git
 cd pi-cold-start-compaction && npm install
+pi install ./pi-cold-start-compaction
 ```
 
-Then add the entry point to `~/.pi/agent/settings.json` (absolute path):
-
-```json
-{
-  "extensions": [
-    "/absolute/path/to/pi-cold-start-compaction/src/index.ts"
-  ]
-}
-```
-
-Restart the Pi session (a Pi WEB session daemon needs its next restart) so the
-new code is imported.
+`pi install` writes the package entry to `~/.pi/agent/settings.json`. Restart the
+Pi session (a Pi WEB session daemon needs its next restart) so the new code is
+imported.
 
 ## Configuration
 
