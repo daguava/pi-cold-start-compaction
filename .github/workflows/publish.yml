@@ -1,0 +1,48 @@
+name: Publish
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Use a trusted-publishing-aware npm
+        run: |
+          npm install -g npm@latest
+          npm config set registry https://registry.npmjs.org/
+
+      - name: Check whether this version is already published
+        id: check
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if npm view "@daguava/pi-cold-start-compaction@$version" version >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Version $version already exists; skipping publish."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install and verify
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          npm ci
+          npm run typecheck
+          npm run test
+          npm run smoke
+
+      - name: Publish with a provenance attestation
+        if: steps.check.outputs.skip != 'true'
+        run: npm publish --provenance --access public
