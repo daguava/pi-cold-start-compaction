@@ -1,6 +1,6 @@
 {
   "name": "@daguava/pi-cold-start-compaction",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Cold-start compaction for Pi Coding Agent: compacts a session on a fast local model exactly when its prompt cache is provably cold (model swap in, or a measured cache miss).",
   "type": "module",
   "license": "MIT",

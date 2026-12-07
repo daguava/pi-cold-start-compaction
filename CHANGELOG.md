@@ -1,8 +1,17 @@
 # Changelog
 
-Not published to npm yet; versions track the local extension.
+## 0.1.1 - 2026-12-07
 
-## 0.1.0 - 2026-12-06
+### Trusted publishing and a sharper first line
+
+- npm releases now publish from GitHub Actions through trusted publishing (OIDC)
+  with a provenance attestation; no token is stored.
+- README opens with the one-sentence contract: a provably cold prompt cache is
+  the trigger, you opt in the models, and a cheap model you choose writes the
+  summary.
+- The surface audit no longer mentions announced skips.
+
+## 0.1.0 - 2026-12-06 - first public checkout
 
 ### First release
 
