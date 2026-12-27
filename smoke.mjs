@@ -54,8 +54,14 @@ const assistantMessage = (usage, m) => ({
   api: m.api,
 });
 
+let latestTurn;
 const fire = async (name, event, ctx) => {
+  if (name === "turn_end") latestTurn = { type: "message", id: event.messageEntryId, message: event.message };
   for (const handler of hooks.get(name) ?? []) await handler(event, ctx);
+  if (name === "turn_end") {
+    for (const handler of hooks.get("agent_settled") ?? []) await handler({ aborted: false }, ctx);
+  }
+  if (name === "turn_end" || name === "model_select") await new Promise((resolve) => setImmediate(resolve));
 };
 
 let ctxRef = undefined;
@@ -85,12 +91,11 @@ const makeCtx = (m, percent = 35, overrides = {}) => {
   }),
   compact: (options) => {
     compactCalls.push(options);
-    options?.onComplete?.({ summary: "s", firstKeptEntryId: "x", tokensBefore: 1 });
-    // Real pi always closes a compaction with session_compact; the extension's
-    // in-flight flag depends on that event, so the harness must deliver it too.
+    // Pi emits session_compact before the extension's completion callback.
     for (const handler of hooks.get("session_compact") ?? []) {
-      handler({ type: "session_compact", fromExtension: true, reason: "threshold", willRetry: false, compactionEntry: { type: "compaction" } }, ctxRef);
+      handler({ type: "session_compact", fromExtension: true, reason: "manual", willRetry: false, compactionEntry: { type: "compaction" } }, ctxRef);
     }
+    options?.onComplete?.({ summary: "s", firstKeptEntryId: "x", tokensBefore: 1 });
   },
   modelRegistry: {
     find: (provider, id) =>
@@ -102,7 +107,7 @@ const makeCtx = (m, percent = 35, overrides = {}) => {
       return canned;
     },
   },
-    sessionManager: { getEntries: () => [] },
+    sessionManager: { getEntries: () => [], getBranch: () => latestTurn ? [latestTurn] : [], getSessionId: () => "smoke" },
     ...overrides,
   };
   ctxRef = built;
@@ -193,7 +198,7 @@ check(
   "wildcard opt-in matches deepseek lanes",
   isOptedInGlob("bigwunkus-basalt/deepseek-v4.1-flash-basalt-iq2xxs", ["*deepseek*"]) &&
     isOptedInGlob("deepseek-v4.1-flash-basalt-iq2xxs", ["*deepseek*"]) &&
-    !isOptedInGlob("bigwunkus-basalt/qwen4-35b-a3b-basalt-nvfp4", ["*deepseek*"]),
+    !isOptedInGlob("bigwunkus-basalt/muse-glimmer-1.5-30b-basalt-nvfp4", ["*deepseek*"]),
   "isOptedInGlob",
 );
 check("bare wildcard patterns are rejected", isOptedInGlob("bigwunkus-basalt/deepseek-x", ["*"]) === false, "accepted");

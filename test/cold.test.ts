@@ -561,7 +561,8 @@ describe("opt-in glob matcher — isOptedInGlob / compileOptInPattern / invalidO
   const DEEPSEEK_IQ1M = "bigwunkus-basalt/deepseek-v4.1-flash-basalt-iq1m";
   /** Zero characters before "deepseek" in the id part. */
   const DEEPSEEK_BARE = "sparkus/deepseek";
-  const QWEN = "bigwunkus-basalt/qwen4-35b-a3b-basalt-nvfp4";
+  const QWEN = "bigwunkus-basalt/muse-glimmer-1.5-30b-basalt-nvfp4";
+  // (non-deepseek example id; the name is historical)
 
   test('"*deepseek*" matches the three deepseek ids, including one with zero characters before the word', () => {
     for (const qualified of [DEEPSEEK_IQ2XXS, DEEPSEEK_IQ1M, DEEPSEEK_BARE]) {

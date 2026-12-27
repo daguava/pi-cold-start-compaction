@@ -11,7 +11,10 @@
  *
  *   Tier B  `turn_end`       — the finished call reported (via `usage.cacheRead`)
  *            that a large prompt was re-prefilled. The cold turn is already
- *            paid; compacting now keeps the following ones cheap.
+ *            paid; a later idle compaction keeps the following ones cheap.
+ *
+ * Automatic triggers only stage intent. Dispatch follows settlement and fresh
+ * idle, queue, branch, model, growth and trigger checks; it never aborts a run.
  *
  * `session_before_compact` replaces the summarization call with the configured
  * fast model. Every failure path passes through to pi's built-in compaction:
@@ -68,7 +71,21 @@ import {
   parseConfigInstruction,
 } from "./prompt.js";
 
+import { evaluateGrowth } from "./growth.js";
+
 const STATUS_KEY = "cold-start";
+
+type PendingIntent = {
+  sessionId: string;
+  modelKey: string;
+  anchorId: string | undefined;
+  userId: string | undefined;
+  compactionId: string | undefined;
+  editId: string | undefined;
+} & (
+  | { tier: "A"; previousModel: ModelRef | undefined; source: "set" | "cycle" | "restore" }
+  | { tier: "B"; messageId: string; usage: UsageCounts; modelChanged: boolean }
+);
 
 interface State {
   config: ColdStartConfig;
@@ -77,6 +94,9 @@ interface State {
   decisions: DecisionLog;
   lastCompactionAt: number | null;
   inFlight: boolean;
+  compactionGeneration: number;
+  intent: PendingIntent | null;
+  intentGeneration: number;
   lastModelKey: string | undefined;
   lastAssistant: { usage: UsageCounts; modelKey: string | undefined } | undefined;
   latestCtx: ExtensionContext | null;
@@ -105,6 +125,9 @@ export default function (pi: ExtensionAPI): void {
     decisions: new DecisionLog(20),
     lastCompactionAt: null,
     inFlight: false,
+    compactionGeneration: 0,
+    intent: null,
+    intentGeneration: 0,
     lastModelKey: undefined,
     lastAssistant: undefined,
     latestCtx: null,
@@ -155,6 +178,8 @@ export default function (pi: ExtensionAPI): void {
     state.lastAssistant = undefined;
     state.lastModelKey = qualifyModelRef(toRef(ctx.model));
     state.inFlight = false;
+    state.compactionGeneration++;
+    invalidateIntent();
     state.lastCompactionAt = null;
   };
 
@@ -169,12 +194,15 @@ export default function (pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", () => {
+    invalidateIntent();
+    state.compactionGeneration++;
     state.inFlight = false;
   });
 
   pi.on("model_select", (event, ctx) => {
     state.latestCtx = ctx;
     const model = toRef(event.model);
+    if (qualifyModelRef(model) !== qualifyModelRef(toRef(ctx.model))) return;
     state.lastModelKey = qualifyModelRef(model);
 
     const evaluation = evaluateModelSelect({
@@ -188,12 +216,15 @@ export default function (pi: ExtensionAPI): void {
       sinceLastCompactionMs: elapsed(state.lastCompactionAt),
     });
 
-    record(evaluation, qualifyModelRef(model));
+    const guarded = guardGrowth(ctx, evaluation);
+    if (!guarded.shouldCompact) record(guarded, qualifyModelRef(model));
     footer(ctx);
-    if (evaluation.shouldCompact) {
-      fireCompaction(ctx, evaluation);
+    invalidateIntent();
+    if (guarded.shouldCompact) {
+      stageIntent(ctx, { tier: "A", previousModel: toRef(event.previousModel ?? undefined), source: event.source });
+      if (ctx.isIdle()) scheduleIntent(ctx);
     } else {
-      note(ctx, evaluation);
+      note(ctx, guarded);
     }
   });
 
@@ -209,6 +240,10 @@ export default function (pi: ExtensionAPI): void {
     );
 
     state.lastAssistant = { usage: usageCounts(assistant.usage), modelKey };
+    if (modelKey !== qualifyModelRef(toRef(ctx.model))) {
+      invalidateIntent();
+      return;
+    }
 
     const evaluation = evaluateTurnEnd({
       config: cfg(),
@@ -222,13 +257,34 @@ export default function (pi: ExtensionAPI): void {
         state.lastModelKey !== undefined && modelKey !== undefined && state.lastModelKey !== modelKey,
     });
 
-    record(evaluation, qualifyModelRef(toRef(ctx.model)));
+    const guarded = guardGrowth(ctx, evaluation, event.messageEntryId);
+    if (!guarded.shouldCompact) record(guarded, qualifyModelRef(toRef(ctx.model)));
     footer(ctx);
-    if (evaluation.shouldCompact) fireCompaction(ctx, evaluation);
-    else note(ctx, evaluation);
+    // The newest turn supersedes prior cache evidence, even when warm or invalid.
+    invalidateIntent();
+    if (guarded.shouldCompact) {
+      stageIntent(ctx, { tier: "B", messageId: event.messageEntryId, usage: usageCounts(assistant.usage),
+        modelChanged: state.lastModelKey !== undefined && modelKey !== undefined && state.lastModelKey !== modelKey });
+    } else note(ctx, guarded);
   });
 
+  pi.on("agent_settled", (event, ctx) => {
+    state.latestCtx = ctx;
+    if (event.aborted) invalidateIntent();
+    else scheduleIntent(ctx);
+  });
+
+  pi.on("input", () => { invalidateIntent(); });
+  pi.on("before_agent_start", () => { invalidateIntent(); });
+  pi.on("agent_start", () => { invalidateIntent(); });
+  pi.on("session_before_switch", () => { invalidateIntent(); });
+  pi.on("session_before_fork", () => { invalidateIntent(); });
+  pi.on("session_before_tree", () => { invalidateIntent(); });
+  pi.on("session_tree", () => { invalidateIntent(); });
+
   pi.on("session_compact", (event, ctx) => {
+    invalidateIntent();
+    state.compactionGeneration++;
     state.inFlight = false;
     state.lastCompactionAt = Date.now();
     if (event.fromExtension) {
@@ -238,6 +294,8 @@ export default function (pi: ExtensionAPI): void {
   });
 
   pi.on("session_compact_failed", (event, ctx) => {
+    invalidateIntent();
+    state.compactionGeneration++;
     state.inFlight = false;
     if (event.fromExtension) {
       const why = event.aborted ? "aborted" : (event.errorMessage ?? "unknown error");
@@ -249,6 +307,7 @@ export default function (pi: ExtensionAPI): void {
   // ── the fast summarizer ─────────────────────────────────────────────────────
 
   pi.on("session_before_compact", async (event, ctx) => {
+    invalidateIntent();
     state.latestCtx = ctx;
     const preparation = event.preparation;
     // One-shot force from /cold-start-now. Kept in this extension's own state: the
@@ -399,7 +458,6 @@ export default function (pi: ExtensionAPI): void {
         note(ctx, undefined, `${label} failed: ${message}`, "error");
       } finally {
         timeout.cleanup();
-        state.inFlight = false;
       }
     }
 
@@ -558,6 +616,7 @@ export default function (pi: ExtensionAPI): void {
   pi.registerCommand("cold-start-now", {
     description: "Force a fast compaction now (bypasses opt-in and gates)",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
+      invalidateIntent();
       state.latestCtx = ctx;
       const focus = args.trim();
       state.forceNext = true;
@@ -702,22 +761,95 @@ export default function (pi: ExtensionAPI): void {
     logEvent(body, kind);
   }
 
+  function invalidateIntent(): void {
+    state.intent = null;
+    state.intentGeneration++;
+  }
+
+  function stageIntent(ctx: ExtensionContext, data:
+    | { tier: "A"; previousModel: ModelRef | undefined; source: "set" | "cycle" | "restore" }
+    | { tier: "B"; messageId: string; usage: UsageCounts; modelChanged: boolean }): void {
+    try {
+      const branch = ctx.sessionManager.getBranch();
+      const modelKey = qualifyModelRef(toRef(ctx.model));
+      if (modelKey === undefined) return;
+      state.intent = {
+        ...data, modelKey, sessionId: ctx.sessionManager.getSessionId(),
+        anchorId: branch.at(-1)?.id,
+        userId: [...branch].reverse().find((e) => e.type === "message" && e.message.role === "user")?.id,
+        compactionId: [...branch].reverse().find((e) => e.type === "compaction")?.id,
+        editId: [...branch].reverse().find((e) => e.type === "context_edit")?.id,
+      };
+    } catch {
+      invalidateIntent();
+    }
+  }
+
+  function scheduleIntent(ctx: ExtensionContext): void {
+    if (state.intent === null) return;
+    const generation = state.intentGeneration;
+    setImmediate(() => {
+      if (generation !== state.intentGeneration || state.intent === null) return;
+      const intent = state.intent;
+      invalidateIntent();
+      try {
+        // No await between the final checks and ctx.compact(): Pi's compact()
+        // enters abort() synchronously, before another JS task can start a run.
+        if (!ctx.isIdle() || ctx.hasPendingMessages() || state.inFlight) return;
+        if (ctx.sessionManager.getSessionId() !== intent.sessionId ||
+            qualifyModelRef(toRef(ctx.model)) !== intent.modelKey) return;
+        const branch = ctx.sessionManager.getBranch();
+        if (intent.anchorId !== undefined && !branch.some((e) => e.id === intent.anchorId)) return;
+        if ([...branch].reverse().find((e) => e.type === "compaction")?.id !== intent.compactionId) return;
+        if ([...branch].reverse().find((e) => e.type === "context_edit")?.id !== intent.editId) return;
+        if ([...branch].reverse().find((e) => e.type === "message" && e.message.role === "user")?.id !== intent.userId) return;
+        const common = { config: cfg(), model: toRef(ctx.model), contextPercent: contextPercentOf(ctx),
+          contextTokens: contextTokensOf(ctx), inFlight: state.inFlight, sinceLastCompactionMs: elapsed(state.lastCompactionAt) };
+        const evaluation = intent.tier === "A"
+          ? evaluateModelSelect({ ...common, previousModel: intent.previousModel, source: intent.source })
+          : evaluateTurnEnd({ ...common, usage: intent.usage, modelChangedSinceLastMessage: intent.modelChanged });
+        const guarded = guardGrowth(ctx, evaluation, intent.tier === "B" ? intent.messageId : undefined);
+        if (!guarded.shouldCompact || !ctx.isIdle() || ctx.hasPendingMessages()) return;
+        record(guarded, intent.modelKey);
+        fireCompaction(ctx, guarded);
+      } catch {
+        // A disposed context or unavailable branch is not safe to compact.
+      }
+    });
+  }
+
+  function guardGrowth(ctx: ExtensionContext, evaluation: TriggerEvaluation, eventEntryId?: string): TriggerEvaluation {
+    if (!evaluation.shouldCompact) return evaluation;
+    try {
+      const result = evaluateGrowth(ctx.sessionManager.getBranch(), ctx.getContextUsage()?.tokens ?? null, eventEntryId);
+      if (result.allowed) return evaluation;
+      return { ...evaluation, shouldCompact: false, skip: { kind: "growth", detail: result.detail } };
+    } catch {
+      return { ...evaluation, shouldCompact: false, skip: { kind: "growth", detail: "branch or context unavailable" } };
+    }
+  }
+
   function fireCompaction(ctx: ExtensionContext, evaluation: TriggerEvaluation): void {
     state.inFlight = true;
+    const generation = ++state.compactionGeneration;
     // The reason is recorded, not announced: pi's own compaction line is the
     // visible signal, and the footer plus /cold-start status carry the detail.
     logEvent(`tier ${evaluation.tier}: ${evaluation.reason ?? "triggered"}`);
-    ctx.compact({
-      onComplete: () => {
-        state.inFlight = false;
-      },
-      onError: (error: Error) => {
-        state.inFlight = false;
-        // Automatic compactions fail silently for the user: pi falls back to its
-        // own compaction, and the failure is in the event log for /cold-start status.
-        logEvent(`compaction failed — ${error.message}; pi's built-in compaction handles it`, "error");
-      },
-    });
+    try {
+      ctx.compact({
+        onComplete: () => {
+          if (generation === state.compactionGeneration) state.inFlight = false;
+        },
+        onError: (error: Error) => {
+          if (generation !== state.compactionGeneration) return;
+          state.inFlight = false;
+          logEvent(`compaction failed — ${error.message}`, "error");
+        },
+      });
+    } catch (error) {
+      if (generation === state.compactionGeneration) state.inFlight = false;
+      logEvent(`compaction dispatch failed — ${error instanceof Error ? error.message : String(error)}`, "error");
+    }
   }
 
   function summarizeSummarizer(id: string): string {

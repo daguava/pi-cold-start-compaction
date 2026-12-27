@@ -37,16 +37,39 @@ surface, so it works on any OpenAI-compatible lane.
 
 Two triggers, separated by certainty. Both also require: extension enabled, the
 **active** model in the opt-in list, context at or above the minimum, no compaction
-in flight, and the cooldown elapsed.
+in flight, the cooldown elapsed, and the post-compaction growth guard satisfied.
 
 | Tier | Signal | Certainty |
 | --- | --- | --- |
-| **A — model swap** | `model_select` into an opted-in model. The new lane has zero KV for this conversation, so the full prefill is guaranteed. | Known *before* the expensive call |
+| **A — model swap** | `model_select` into an opted-in model. The new lane has zero KV for this conversation, so the full prefill is guaranteed. | Known before its next call; busy runs are not interrupted |
 | **B — measured cache miss** | The finished turn reports (via `usage.cacheRead`) that a large prompt was re-prefilled. | Known one turn late; the next calls get the benefit |
+
+Automatic triggers stage an intent rather than interrupting a run. Tier B waits
+until `agent_settled`; a model selection while busy does the same. Dispatch is
+scheduled after settlement and checks that Pi is idle with no reported queued
+messages, then revalidates the branch, model, settings, growth and trigger evidence.
+A newer assistant turn replaces earlier evidence, and new input, session/tree
+changes, compaction or an aborted run discard the intent. If a new run wins the
+race, the intent is dropped rather than retried. Manual commands retain their
+existing behavior.
 
 Swapping **away** from an opted-in model to one that is not opted in does nothing:
 the destination lane's cache cost is its own business, and compacting would throw
 away context you may still want.
+
+After any successful compaction on the active branch, the first valid assistant
+usage establishes a baseline. Automatic cold-start compaction is blocked until
+Pi's current context estimate is at least **20,000 tokens above that baseline**;
+the first post-compaction turn itself never triggers it. Unknown baseline or
+context blocks conservatively. A context edit after that compaction also blocks
+automatic cold-start compaction until another compaction, because projected context
+estimates may no longer be comparable with the raw usage baseline. The guard is
+reconstructed from branch history, so restart and tree navigation cannot erase it.
+Cooldown and all other gates still apply; `/compact` and `/cold-start-now` are
+unaffected. Growth is a context-token
+estimate, not a measurement of semantic work, and is not configurable in v1.
+This guard controls this extension's triggers only, not Pi's own automatic
+compaction or other extensions.
 
 Idle time is deliberately **not** a trigger. Local engines keep a slot warm until
 it is evicted; there is no five-minute TTL to time against.
@@ -119,7 +142,8 @@ imported.
   which is why percent is right here). Token form: fewer cached tokens than the
   floor is cold.
 - `minPromptTokens` — noise floor. Small prompts have meaningless hit ratios.
-- `cooldownMs` — never two compactions back to back.
+- `cooldownMs` — minimum time between compactions observed in this runtime;
+  the independent branch-derived growth guard also applies.
 - `onRestore` — include session restores in Tier A. A restore is **always** a cold
   start (the slot lived in the previous process), so this is about scope, not
   warmth: off, a session opened to be read is left alone and Tier B judges it after
@@ -230,8 +254,9 @@ is visible in the log, and on same-lane sessions it does not happen at all.
 
 Both can be enabled. `pi-idle-compact` compacts an idle session that is close to
 the context wall (default 75% after 3 minutes idle). This one compacts at swaps and
-at measured cache misses, generally below that. The cooldown in each prevents
-back-to-back work; if a compaction entry appeared within the cooldown, both skip.
+at measured cache misses, generally below that. Each has its own guards; the
+cold-start growth guard observes compactions from any source on the active branch,
+but does not prevent compactions initiated by pi-idle-compact or Pi itself.
 
 ## Development
 

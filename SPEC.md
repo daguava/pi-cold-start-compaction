@@ -50,7 +50,7 @@ is evicted. `idle > TTL` only matters for TTL providers (Anthropic `promptCache`
 ## 3. Triggers — two tiers
 
 Both gates are shared: extension enabled, active model in `models.optIn`, context
-usage ≥ `trigger.minContext` (default 20% of the window), no compaction in flight,
+usage ≥ `trigger.minContext` (default 50,000 tokens), no compaction in flight,
 and `trigger.cooldownMs` elapsed since the last compaction. Any failure skips the
 trigger, never throws.
 
@@ -67,7 +67,7 @@ is always a cold prefix, in every one of its three shapes:
 
 So there is deliberately **no "did the lane really change?" gate**. `previousModel`
 is read only to word the log line (`switched to X from Y`), never to decide. The
-gate list is opt-in, context minimum, cooldown, in-flight — nothing else:
+gates include opt-in, context minimum, cooldown, in-flight and growth:
 
 ```text
 on model_select({ model, previousModel, source }):
@@ -77,7 +77,7 @@ on model_select({ model, previousModel, source }):
   if contextPercent < minContext       -> skip   (too little context to matter)
   if cooldownActive()                  -> skip
   if compactionInFlight                -> skip
-  ctx.compact()                        (fast summarizer handles it)
+  stage an intent; dispatch only after idle revalidation
 ```
 
 `onRestore: false` is a scope preference, not an inference: it excludes restores
@@ -95,8 +95,8 @@ remote). See §6.1.
 
 ### 3.2 Tier B — reactive, on cold evidence (probabilistic)
 
-Fires at `turn_end` when the completed assistant message shows the just-finished
-request was re-prefilled. Compaction then keeps the *next* calls cheap.
+Stages at `turn_end` when the completed assistant message shows the just-finished
+request was re-prefilled. Compaction is deferred until the run settles.
 
 ```text
 on turn_end({ message }):
@@ -109,12 +109,40 @@ on turn_end({ message }):
   if modelChangedSince(previousAssistantMessage) -> cold = true   (extension loaded mid-run)
   if !cold                             -> skip
   ... shared gates ...
-  ctx.compact()
+  stage an intent; dispatch only after idle revalidation
 ```
 
+Intent dispatch is deferred with `setImmediate` after `agent_settled` (or after
+an idle model selection), never during `turn_end` or `agent_end`. At dispatch,
+check `isIdle()` and `hasPendingMessages()` immediately before `ctx.compact()`,
+with no asynchronous gap, and re-evaluate model, configuration, cooldown, growth,
+branch identity and the latest turn's evidence. A subsequent turn supersedes
+older evidence. Input, run start, session/tree transition, compaction, shutdown
+or aborted settlement invalidates pending work. If a new run or queued work wins
+the race, drop the intent; do not retry it. Pi's public idle and queue signals
+cannot expose every concurrent prompt preflight or external extension action, so
+this is not a cross-extension scheduling lock.
+
 First-turn-of-run messages legitimately show `cacheRead == 0`; the
-`minContext` gate keeps fresh sessions silent, and a resumed large session
-compacting once is intended behaviour.
+`minContext` gate keeps fresh sessions silent. Both tiers additionally use the
+post-compaction growth guard below, including on resume.
+
+### 3.2.1 Post-compaction growth guard
+
+On the active branch, find the most recent successful compaction entry, regardless
+of its source. The first subsequent assistant message with valid, nonzero usage
+is the baseline; its own `turn_end` never fires an automatic compaction. Both
+tiers remain blocked until the current context estimate is at least 20,000 tokens
+above that baseline. Unknown branch, baseline, or current token count blocks
+conservatively. Any context edit after that compaction blocks the guard until a
+later compaction, because the raw usage baseline may not be comparable to the
+projected context estimate. An assistant turn must be the latest valid assistant
+entry on the active branch; a model selection whose destination differs from the
+current context model is ignored. The baseline is reconstructed on every evaluation, surviving
+restart and tree navigation. Failure without a compaction entry does not reset it.
+The regular cooldown, in-flight and trigger gates still apply. Manual compaction
+commands bypass this guard. The rule only controls this extension's automatic
+triggers; it does not block Pi or other extensions from compacting.
 
 ### 3.3 Decision record and notices
 
@@ -195,7 +223,7 @@ pins it, and `"off"` sends no reasoning field.
 
 - `summarizer.model` is a provider-qualified id, resolved with
   `ctx.modelRegistry.find(provider, modelId)`.
-- Default: `bigwunkus-basalt/qwen4-35b-a3b-basalt-nvfp4` (1M slot, cheap, fast).
+- Default: `bigwunkus-basalt/muse-glimmer-1.5-30b-basalt-nvfp4` (512K slot, fast), with `qwen-3.8-27b-basalt-nvfp4` and `mistral-5-nano-basalt-mxfp4` as fallbacks.
 - `summarizer.fallbacks[]` is tried in order when resolution or the call fails.
 - Window guard: skip to the next fallback (then to passthrough) when
   `model.contextWindow < tokensBefore + maxTokens + 4096`, counting pi's own
@@ -233,8 +261,11 @@ bad file degrades to defaults and never throws.
     "onRestore": false
   },
   "summarizer": {
-    "model": "bigwunkus-basalt/qwen4-35b-a3b-basalt-nvfp4",
-    "fallbacks": [],
+    "model": "bigwunkus-basalt/muse-glimmer-1.5-30b-basalt-nvfp4",
+    "fallbacks": [
+      "bigwunkus-basalt/qwen-3.8-27b-basalt-nvfp4",
+      "bigwunkus-basalt/mistral-5-nano-basalt-mxfp4"
+    ],
     "thinkingLevel": null,
     "maxTokens": null,
     "timeoutMs": 180000

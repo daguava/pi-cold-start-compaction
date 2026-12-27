@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Defer automatic compaction until a verified idle boundary; discard stale intent
+  instead of interrupting an active agent run.
+- Prevent automatic cold-start recompaction until the active branch has grown by
+  20,000 context tokens since its first valid post-compaction assistant usage.
+  The guard survives resume and tree navigation; manual commands remain available.
+
 ## 0.1.1 - 2026-12-07
 
 ### Trusted publishing and a sharper first line

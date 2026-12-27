@@ -80,8 +80,11 @@ export const DEFAULTS: ColdStartConfig = {
   cooldownMs: 60_000,
   onRestore: false,
   summarizer: {
-    model: "bigwunkus-basalt/qwen4-35b-a3b-basalt-nvfp4",
-    fallbacks: [],
+    model: "bigwunkus-basalt/muse-glimmer-1.5-30b-basalt-nvfp4",
+    fallbacks: [
+      "bigwunkus-basalt/qwen-3.8-27b-basalt-nvfp4",
+      "bigwunkus-basalt/mistral-5-nano-basalt-mxfp4",
+    ],
     thinkingLevel: null,
     maxTokens: null,
     timeoutMs: 180_000,

@@ -148,7 +148,7 @@ export function buildConfigInstructionSystemPrompt(settings: readonly string[]):
     "",
     "Rules:",
     "- Emit one entry per setting you are confident about; do not invent keys.",
-    '- Values are strings, exactly as a person would type them after the slash command: "10%", "50000", "*deepseek*", "bigwunkus-basalt/qwen4-35b-a3b-basalt-nvfp4".',
+    '- Values are strings, exactly as a person would type them after the slash command: "10%", "50000", "*deepseek*", "bigwunkus-basalt/muse-glimmer-1.5-30b-basalt-nvfp4".',
     "- For opt-in, a family request such as 'all deepseek models' becomes a single glob like *deepseek*.",
     '- If the request is unclear or unsafe, return {"changes":[],"note":"..."} explaining why.',
     "- Never emit more than 12 entries.",

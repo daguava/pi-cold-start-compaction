@@ -148,7 +148,10 @@ describe("defaults when no config file exists (SPEC §6)", () => {
       null,
       "null sends no cap: pi's own compaction passes no maxTokens either",
     );
-    assert.deepEqual(DEFAULTS.summarizer.fallbacks, []);
+    assert.deepEqual(DEFAULTS.summarizer.fallbacks, [
+      "bigwunkus-basalt/qwen-3.8-27b-basalt-nvfp4",
+      "bigwunkus-basalt/mistral-5-nano-basalt-mxfp4",
+    ]);
     assert.equal(DEFAULTS.retention, "pi");
     assert.equal("notify" in DEFAULTS, false, "notices are gone, so the setting is gone");
   });
@@ -615,7 +618,10 @@ describe("PI_COLD_START_* env overrides win over the file (SPEC §6)", () => {
       onRestore: true,
       summarizer: {
         model: "fast/model",
-        fallbacks: [],
+        fallbacks: [
+          "bigwunkus-basalt/qwen-3.8-27b-basalt-nvfp4",
+          "bigwunkus-basalt/mistral-5-nano-basalt-mxfp4",
+        ],
         thinkingLevel: null,
         maxTokens: null,
         timeoutMs: 180_000,
@@ -1490,7 +1496,7 @@ describe("applySettings batches: order, continuation, per-change errors (SPEC §
       { key: "summarizer.model", value: "backup/model" },
       { key: "summarizer.fallbacks", value: "backup/model" },
     ]);
-    assert.deepEqual(result.applied.map((change) => change.before), [DEFAULTS.summarizer.model, "(none)"]);
+    assert.deepEqual(result.applied.map((change) => change.before), [DEFAULTS.summarizer.model, DEFAULTS.summarizer.fallbacks.join(", ")]);
     assert.deepEqual(result.config.summarizer.fallbacks, ["backup/model"]);
     assert.ok(
       result.errors.some((error) => /appears in its own fallback list/.test(error)),

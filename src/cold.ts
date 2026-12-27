@@ -55,7 +55,8 @@ export interface SkipReason {
     | "prompt-below-noise-floor"
     | "no-context-usage"
     | "warm"
-    | "restore";
+    | "restore"
+    | "growth";
   detail: string;
 }
 
